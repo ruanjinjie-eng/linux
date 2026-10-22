@@ -69,6 +69,69 @@ static u32 resctrl_num_partid = 1;
 static bool resctrl_using_extra_partids;
 
 /*
+ * Maps the flat monitoring index and a request PARTID onto a CLOSID, so the
+ * hot paths only do arithmetic:
+ *
+ *	CLOSID = (request PARTID % resctrl_num_closid) / partids_per_closid
+ *	CLOSID = monitoring group % closid_mod
+ *
+ * The RMIDs stay dependent on the CLOSID allocator: the flat index decodes
+ * to exactly one control group and the allocator only hands a group the
+ * RMIDs that map to it, so CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID stays set.
+ *
+ * resctrl_update_partid_translation() is the only writer. It runs at setup
+ * and when CDP changes, both under rdtgroup_mutex, which the readers also
+ * hold, so no lock is needed here. A reader added without that mutex must
+ * use READ_ONCE().
+ */
+struct resctrl_partid_translation {
+	u32 partids_per_closid;	/* 2 with CDP, 1 otherwise */
+	u32 num_mon_groups;
+	u32 closid_mod;
+};
+
+static struct resctrl_partid_translation partid_translation = {
+	.partids_per_closid = 1,
+	.num_mon_groups = 1,
+	.closid_mod = 1,
+};
+
+/* Hand the grouping to mpam_devices.c, which programs it into the MSCs. */
+static void resctrl_update_partid_translation(void)
+{
+	struct resctrl_partid_translation *t = &partid_translation;
+	u32 num_partid = (u32)mpam_partid_max + 1;
+
+	t->partids_per_closid = cdp_enabled ? 2 : 1;
+
+	if (resctrl_using_extra_partids) {
+		/*
+		 * A monitoring group is one request PARTID, or a (data, code)
+		 * pair of them with CDP. Leave room for every request PARTID
+		 * of a group, and wrap the group onto the control group that
+		 * owns its internal PARTID.
+		 */
+		t->num_mon_groups = num_partid / t->partids_per_closid;
+		t->closid_mod = resctrl_num_closid / t->partids_per_closid;
+	} else {
+		t->num_mon_groups = resctrl_num_closid;
+		t->closid_mod = resctrl_num_closid;
+	}
+
+	mpam_partid_map_init(resctrl_num_partid, resctrl_num_closid);
+}
+
+/* resctrl is gone: the driver falls back to the 1:1 mapping. */
+static void resctrl_forget_partid_translation(void)
+{
+	mpam_partid_map_exit();
+	resctrl_using_extra_partids = false;
+	partid_translation.partids_per_closid = 1;
+	partid_translation.num_mon_groups = 1;
+	partid_translation.closid_mod = 1;
+}
+
+/*
  * We use cacheinfo to discover the size of the caches and their id. cacheinfo
  * populates this from a device_initcall(). mpam_resctrl_setup() must wait.
  */
@@ -244,6 +307,9 @@ int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 	else
 		l3->mon.num_rmid = resctrl_arch_system_num_rmid_idx();
 
+	/* CDP changes what a CLOSID means. */
+	resctrl_update_partid_translation();
+
 	/* The mbw_max feature can't hide cdp as it's a per-partid maximum. */
 	if (cdp_enabled && !mpam_resctrl_controls[RDT_RESOURCE_MBA].cdp_enabled)
 		mpam_resctrl_controls[RDT_RESOURCE_MBA].resctrl_res.alloc_capable = false;
@@ -327,22 +393,16 @@ void resctrl_arch_rmid_idx_decode(u32 idx, u32 *closid, u32 *rmid)
 		u32 grp = resctrl_rmid_to_grp(idx);
 
 		*rmid = idx;
-		if (!cdp_enabled) {
-			*closid = mpam_partid_to_intpartid(grp);
-		} else if (grp < resctrl_num_partid / 2) {
-			/*
-			 * The flat index is a monitoring group whose
-			 * request PARTIDs are 2*grp and 2*grp+1. Those
-			 * map onto the internal PARTID pair of control
-			 * group grp % (N/2). The upper half of the
-			 * flat index space has no such pair and must
-			 * never be allocated.
-			 */
-			*closid = grp % (resctrl_num_closid / 2);
-		} else {
-			/* Never matches a target CLOSID. */
+
+		/*
+		 * Groups that need a request PARTID the hardware doesn't
+		 * have are not allocatable; the last CLOSID never matches
+		 * one, but it still indexes closid_num_dirty_rmid[].
+		 */
+		if (grp < partid_translation.num_mon_groups)
+			*closid = grp % partid_translation.closid_mod;
+		else
 			*closid = resctrl_num_closid - 1;
-		}
 		return;
 	}
 
@@ -425,18 +485,14 @@ void resctrl_arch_set_closid_rmid(struct task_struct *tsk, u32 closid, u32 rmid)
 
 static bool resctrl_partid_in_closid(u16 partid, u32 closid)
 {
+	u32 grp = partid % resctrl_num_closid;
+
 	/*
-	 * Translate the request PARTID to its internal PARTID first, then
-	 * halve it for CDP. Doing it the other way round wraps the upper
-	 * odd internal PARTIDs and maps them to the wrong control group.
+	 * A control group owns the request PARTIDs whose internal PARTID
+	 * is either half of the group's (data, code) pair, reduced with
+	 * the same setup-time arithmetic as the RMID decoding.
 	 */
-	if (resctrl_using_extra_partids)
-		partid = mpam_partid_to_intpartid(partid);
-
-	if (cdp_enabled)
-		partid >>= 1;
-
-	return partid == closid;
+	return grp / partid_translation.partids_per_closid == closid;
 }
 
 bool resctrl_arch_match_closid(struct task_struct *tsk, u32 closid)
@@ -2032,7 +2088,7 @@ static void mpam_resctrl_configure_partids(void)
 		resctrl_num_partid = num_closid;
 	}
 
-	mpam_partid_map_init(resctrl_num_partid, resctrl_num_closid);
+	resctrl_update_partid_translation();
 
 	pr_debug("PARTIDs: monitor=%u closid=%u extra=%u\n",
 		 resctrl_num_partid, resctrl_num_closid,
@@ -2097,7 +2153,7 @@ int mpam_resctrl_setup(void)
 	if (resctrl_using_extra_partids && !resctrl_arch_mon_capable()) {
 		resctrl_using_extra_partids = false;
 		resctrl_num_partid = resctrl_num_closid;
-		mpam_partid_map_init(resctrl_num_partid, resctrl_num_closid);
+		resctrl_update_partid_translation();
 	}
 
 	cpus_read_unlock();
@@ -2105,13 +2161,13 @@ int mpam_resctrl_setup(void)
 	if (!resctrl_arch_alloc_capable() && !resctrl_arch_mon_capable()) {
 		pr_debug("No alloc(%u) or monitor(%u) found - resctrl not supported\n",
 			 resctrl_arch_alloc_capable(), resctrl_arch_mon_capable());
-		mpam_partid_map_exit();
+		resctrl_forget_partid_translation();
 		return -EOPNOTSUPP;
 	}
 
 	err = resctrl_init();
 	if (err) {
-		mpam_partid_map_exit();
+		resctrl_forget_partid_translation();
 		return err;
 	}
 
@@ -2122,7 +2178,7 @@ int mpam_resctrl_setup(void)
 internal_error:
 	cpus_read_unlock();
 	/* mpam_disable() resets the RIS with the 1:1 mapping. */
-	mpam_partid_map_exit();
+	resctrl_forget_partid_translation();
 	pr_debug("Internal error %d - resctrl not supported\n", err);
 	return err;
 }
@@ -2135,8 +2191,7 @@ void mpam_resctrl_exit(void)
 	WRITE_ONCE(resctrl_enabled, false);
 	resctrl_exit();
 
-	/* resctrl is gone: forget how the PARTIDs were grouped. */
-	mpam_partid_map_exit();
+	resctrl_forget_partid_translation();
 }
 
 static void mpam_resctrl_teardown_mon(struct mpam_resctrl_mon *mon, struct mpam_class *class)
