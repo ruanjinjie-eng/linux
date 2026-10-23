@@ -19,6 +19,9 @@ static void test__props_mismatch(struct kunit *test)
 	memset(&child, 0, sizeof(child));
 	KUNIT_EXPECT_EQ(test, memcmp(&parent, &child, sizeof(child)), 0);
 
+	/* Zero is a valid limit, so the parent starts at U16_MAX. */
+	parent.partid_max = U16_MAX;
+	parent.intpartid_max = U16_MAX;
 	memset(&child, 0xff, sizeof(child));
 	__props_mismatch(&parent, &child, true);
 
