@@ -161,6 +161,18 @@ static DEFINE_SPINLOCK(partid_max_lock);
 static u32 mpam_num_closid;
 static u32 mpam_num_partid;
 
+void mpam_partid_map_init(u32 num_partid, u32 num_closid)
+{
+	mpam_num_partid = num_partid;
+	mpam_num_closid = num_closid;
+}
+
+void mpam_partid_map_exit(void)
+{
+	mpam_num_closid = 0;
+	mpam_num_partid = 0;
+}
+
 /*
  * Map a request PARTID onto its owning control group using modulo
  * interleaving, which keeps the request PARTIDs below the control group
@@ -1157,6 +1169,9 @@ static int mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 	 *
 	 * A RIS that implements PARTID narrowing has one configuration per
 	 * internal PARTID, and several request PARTIDs share it.
+	 * Keep msc->partid_max at the full request PARTID range. The resctrl
+	 * glue code will broadcast a control group's configuration to every
+	 * request PARTID that maps onto that group's internal PARTID.
 	 */
 	props->partid_max = FIELD_GET(MPAMF_IDR_PARTID_MAX, ris->idr);
 	props->intpartid_max = props->partid_max;
@@ -1173,7 +1188,6 @@ static int mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 
 		mpam_set_feature(mpam_feat_partid_nrw, props);
 		props->intpartid_max = min(props->intpartid_max, intpartid_max);
-		msc->partid_max = min(msc->partid_max, intpartid_max);
 	}
 
 	return 0;
@@ -1881,6 +1895,13 @@ static int mpam_reprogram_ris_partid(struct mpam_msc_ris *ris, u16 partid,
 		/* Update the intpartid mapping */
 		u16 intpartid = mpam_partid_to_intpartid(partid);
 
+		/*
+		 * Without resctrl's map, 1:1 can exceed the intPARTID
+		 * range; wrap it like resctrl does.
+		 */
+		if (intpartid > rprops->intpartid_max)
+			intpartid %= (u32)rprops->intpartid_max + 1;
+
 		ret = mpam_write_partsel_reg(msc, INTPARTID,
 					     MPAMCFG_INTPARTID_INTERNAL | intpartid);
 		if (ret)
@@ -2190,11 +2211,17 @@ struct mpam_write_config_arg {
 static int __write_config(void *arg)
 {
 	struct mpam_write_config_arg *c = arg;
+	struct mpam_config reset_cfg = {};
 	int ret;
 
 	if (!mpam_num_closid)
 		return mpam_reprogram_ris_partid(c->ris, c->partid,
 						 &c->comp->cfg[c->partid]);
+
+	/* PARTIDs past the grouped range have no configuration; reset them. */
+	if (c->partid >= mpam_num_partid)
+		return mpam_reprogram_ris_partid(c->ris, c->partid,
+						 &reset_cfg);
 
 	/* c->partid is the control group, and must be a valid one. */
 	WARN_ON_ONCE(c->partid >= mpam_num_closid);
@@ -2255,6 +2282,15 @@ static void mpam_reprogram_msc(struct mpam_msc *msc)
 
 			arg.partid = partid;
 			mpam_touch_msc(msc, __write_config, &arg);
+		}
+
+		if (mpam_num_closid &&
+		    mpam_num_partid < mpam_partid_max + 1) {
+			for (u32 partid = mpam_num_partid;
+			     partid <= mpam_partid_max; partid++) {
+				arg.partid = partid;
+				mpam_touch_msc(msc, __write_config, &arg);
+			}
 		}
 		ris->in_reset_state = reset;
 
