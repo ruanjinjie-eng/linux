@@ -155,6 +155,27 @@ static bool partid_max_init, partid_max_published;
 static DEFINE_SPINLOCK(partid_max_lock);
 
 /*
+ * How resctrl groups the request PARTIDs into control groups. Zero means
+ * resctrl support is not active, and every PARTID maps onto itself.
+ */
+static u32 mpam_num_closid;
+static u32 mpam_num_partid;
+
+/*
+ * Map a request PARTID onto its owning control group using modulo
+ * interleaving, which keeps the request PARTIDs below the control group
+ * count 1:1, so the reserved PARTIDs are unaffected. A PARTID outside
+ * the grouped range maps onto itself.
+ */
+u16 mpam_partid_to_intpartid(u16 partid)
+{
+	if (!mpam_num_closid || partid >= mpam_num_partid)
+		return partid;
+
+	return partid % mpam_num_closid;
+}
+
+/*
  * mpam is enabled once all devices have been probed from CPU online callbacks,
  * scheduled via this work_struct. If access to an MSC depends on a CPU that
  * was not brought online at boot, this can happen surprisingly late.
@@ -1858,16 +1879,26 @@ static int mpam_reprogram_ris_partid(struct mpam_msc_ris *ris, u16 partid,
 
 	if (mpam_has_feature(mpam_feat_partid_nrw, rprops)) {
 		/* Update the intpartid mapping */
+		u16 intpartid = mpam_partid_to_intpartid(partid);
+
 		ret = mpam_write_partsel_reg(msc, INTPARTID,
-					     MPAMCFG_INTPARTID_INTERNAL | partid);
+					     MPAMCFG_INTPARTID_INTERNAL | intpartid);
 		if (ret)
 			return ret;
+
+		/*
+		 * The internal PARTID holds the configuration. Only the
+		 * request PARTID that maps onto itself writes the controls,
+		 * the others share the same internal PARTID.
+		 */
+		if (partid != intpartid)
+			goto post_config_change;
 
 		/*
 		 * Then switch to the 'internal' partid to update the
 		 * configuration.
 		 */
-		ret = __mpam_intpart_sel(ris->ris_idx, partid, msc);
+		ret = __mpam_intpart_sel(ris->ris_idx, intpartid, msc);
 		if (ret)
 			return ret;
 	}
@@ -1977,6 +2008,7 @@ static int mpam_reprogram_ris_partid(struct mpam_msc_ris *ris, u16 partid,
 			return ret;
 	}
 
+post_config_change:
 	mpam_quirk_post_config_change(ris, partid, cfg);
 
 	return 0;
@@ -2158,9 +2190,33 @@ struct mpam_write_config_arg {
 static int __write_config(void *arg)
 {
 	struct mpam_write_config_arg *c = arg;
+	int ret;
 
-	return mpam_reprogram_ris_partid(c->ris, c->partid,
-					 &c->comp->cfg[c->partid]);
+	if (!mpam_num_closid)
+		return mpam_reprogram_ris_partid(c->ris, c->partid,
+						 &c->comp->cfg[c->partid]);
+
+	/* c->partid is the control group, and must be a valid one. */
+	WARN_ON_ONCE(c->partid >= mpam_num_closid);
+
+	/*
+	 * A control group owns every request PARTID that maps onto it. Write
+	 * the group's configuration into each of them. Resources that
+	 * implement narrowing collapse them back onto a single internal
+	 * PARTID, so only the first write changes the hardware.
+	 */
+	for (u32 p = c->partid; p < mpam_num_partid; p += mpam_num_closid) {
+		ret = mpam_reprogram_ris_partid(c->ris, p, &c->comp->cfg[c->partid]);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static u32 mpam_num_cfg(void)
+{
+	return mpam_num_closid ? : mpam_partid_max + 1;
 }
 
 static void mpam_reprogram_msc(struct mpam_msc *msc)
@@ -2188,7 +2244,7 @@ static void mpam_reprogram_msc(struct mpam_msc *msc)
 		arg.comp = ris->vmsc->comp;
 		arg.ris = ris;
 		reset = true;
-		for (u32 partid = 0; partid <= mpam_partid_max; partid++) {
+		for (u32 partid = 0; partid < mpam_num_cfg(); partid++) {
 			cfg = &ris->vmsc->comp->cfg[partid];
 			if (!bitmap_empty(cfg->features, MPAM_FEATURE_LAST))
 				reset = false;
