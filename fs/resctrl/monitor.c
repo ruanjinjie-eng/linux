@@ -71,6 +71,15 @@ static u32 *closid_num_dirty_rmid;
 static unsigned int rmid_limbo_count;
 
 /*
+ * Only used when CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID is defined.
+ *
+ * @limbo_cdp_enabled - The CDP state the RMIDs were last checked under.
+ * @limbo_cdp_rebuild - True if the mount asked for a different CDP state.
+ */
+static bool limbo_cdp_enabled;
+static bool limbo_cdp_rebuild;
+
+/*
  * @rmid_entry - The entry in the limbo and free lists.
  */
 static struct rmid_entry	*rmid_ptrs;
@@ -1040,6 +1049,99 @@ void mbm_setup_overflow_handler(struct rdt_l3_mon_domain *dom, unsigned long del
 		schedule_delayed_work_on(cpu, &dom->mbm_over, delay);
 }
 
+/*
+ * A change of the CDP state changes how every RMID is read, so any RMID, free
+ * or in limbo, may now count cache lines left by another. Put every RMID that
+ * can be allocated in limbo. The others can neither be read nor allocated
+ * until the CDP state changes back. Without a resource that can allocate, only
+ * the default CLOSID is used.
+ */
+static void limbo_redirty_all(void)
+{
+	struct rdt_resource *r = resctrl_arch_get_resource(RDT_RESOURCE_L3);
+	u32 num_closid = resctrl_arch_alloc_capable() ? closids_supported() : 1;
+	struct rmid_entry *entry, *tmp;
+	struct rdt_l3_mon_domain *d;
+
+	lockdep_assert_cpus_held();
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	if (!resctrl_is_mon_event_enabled(QOS_L3_OCCUP_EVENT_ID) ||
+	    list_empty(&r->mon_domains))
+		return;
+
+	/* Only the default group exists, so this frees every other RMID. */
+	list_for_each_entry_rcu(d, &r->mon_domains, hdr.list, lockdep_is_cpus_held())
+		release_limbo_rmids(d);
+
+	/* The walk below relies on every RMID being on the free list. */
+	WARN_ON_ONCE(rmid_limbo_count);
+
+	list_for_each_entry_safe(entry, tmp, &rmid_free_lru, list) {
+		if (entry->closid >= num_closid)
+			continue;
+
+		list_del(&entry->list);
+		limbo_add_entry(entry);
+	}
+}
+
+/**
+ * cqm_request_cdp_rebuild() - Record that the RMIDs may need a rebuild.
+ *
+ * Called once the architecture has enabled CDP. The CPUs may tag cache lines
+ * with the code PARTID from then on, so a mount that fails before the RMIDs
+ * are checked must leave the request in place for the next one. Before the
+ * first mount has set up the RMIDs there is no state to rebuild, and
+ * setup_rmid_lru_list() records the state that mount applies.
+ */
+void cqm_request_cdp_rebuild(void)
+{
+	if (!IS_ENABLED(CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID))
+		return;
+
+	if (rmid_ptrs && !limbo_cdp_enabled)
+		limbo_cdp_rebuild = true;
+}
+
+/* The CDP state the architecture has enabled on any resource. */
+static bool limbo_cdp_state(void)
+{
+	struct rdt_resource *res;
+	bool enabled = false;
+
+	for_each_rdt_resource(res)
+		enabled |= resctrl_arch_get_cdp_enabled(res->rid);
+
+	return enabled;
+}
+
+/**
+ * cqm_rebuild_rmids() - Rebuild the dirty RMIDs if the CDP state changed.
+ *
+ * Called from setup_rmid_lru_list() on every mount after the first. The state
+ * is compared with the state the RMIDs were last checked under. A rebuild
+ * request recorded by cqm_request_cdp_rebuild() covers a mount that enabled
+ * CDP and then failed before this point.
+ */
+static void cqm_rebuild_rmids(void)
+{
+	bool cdp_enabled;
+
+	if (!IS_ENABLED(CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID))
+		return;
+
+	cdp_enabled = limbo_cdp_state();
+
+	if (!limbo_cdp_rebuild && cdp_enabled == limbo_cdp_enabled)
+		return;
+
+	limbo_redirty_all();
+
+	limbo_cdp_enabled = cdp_enabled;
+	limbo_cdp_rebuild = false;
+}
+
 int setup_rmid_lru_list(void)
 {
 	struct rmid_entry *entry = NULL;
@@ -1056,13 +1158,21 @@ int setup_rmid_lru_list(void)
 	 * until resctrl_exit(). Note that the RMIDs in limbo stay in limbo
 	 * across an unmount and are checked again after the next mount.
 	 */
-	if (rmid_ptrs)
+	if (rmid_ptrs) {
+		cqm_rebuild_rmids();
 		return 0;
+	}
 
 	idx_limit = resctrl_arch_system_num_rmid_idx();
 	rmid_ptrs = kzalloc_objs(struct rmid_entry, idx_limit);
 	if (!rmid_ptrs)
 		return -ENOMEM;
+
+	/*
+	 * The mount applies the CDP state before setting up the RMIDs, so
+	 * record the state they are handed out under.
+	 */
+	limbo_cdp_enabled = limbo_cdp_state();
 
 	for (i = 0; i < idx_limit; i++) {
 		entry = &rmid_ptrs[i];
