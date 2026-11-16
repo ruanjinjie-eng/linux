@@ -953,6 +953,38 @@ void mbm_setup_overflow_handler(struct rdt_l3_mon_domain *dom, unsigned long del
 		schedule_delayed_work_on(cpu, &dom->mbm_over, delay);
 }
 
+/*
+ * An architecture may derive the (CLOSID, RMID) pair an index decodes
+ * to from the mount options, e.g. CDP, so the pair an RMID decodes to
+ * can differ between mounts: without re-decoding, a free RMID is
+ * handed to a CLOSID it does not belong to, and the per-CLOSID dirty
+ * count of an RMID that stayed in limbo no longer matches the CLOSID
+ * the release path decrements.
+ */
+static void rebuild_rmid_decoding(u32 idx_limit)
+{
+	struct rdt_resource *r = resctrl_arch_get_resource(RDT_RESOURCE_L3);
+	struct rmid_entry *entry;
+	u32 idx;
+
+	if (IS_ENABLED(CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID)) {
+		u32 num_closid = resctrl_arch_get_num_closid(r);
+
+		memset(closid_num_dirty_rmid, 0,
+		       num_closid * sizeof(*closid_num_dirty_rmid));
+	}
+
+	for (idx = 0; idx < idx_limit; idx++) {
+		entry = &rmid_ptrs[idx];
+
+		resctrl_arch_rmid_idx_decode(idx, &entry->closid, &entry->rmid);
+
+		if (IS_ENABLED(CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID) &&
+		    entry->busy)
+			closid_num_dirty_rmid[entry->closid]++;
+	}
+}
+
 int setup_rmid_lru_list(void)
 {
 	struct rmid_entry *entry = NULL;
@@ -963,16 +995,19 @@ int setup_rmid_lru_list(void)
 	if (!resctrl_arch_mon_capable())
 		return 0;
 
-	/*
-	 * Called on every mount, but the number of RMIDs cannot change
-	 * after the first mount, so keep using the same set of rmid_ptrs[]
-	 * until resctrl_exit(). Note that the limbo handler continues to
-	 * access rmid_ptrs[] after resctrl is unmounted.
-	 */
-	if (rmid_ptrs)
-		return 0;
-
 	idx_limit = resctrl_arch_system_num_rmid_idx();
+
+	/*
+	 * Called on every mount. The RMID count cannot change after the
+	 * first mount, and the limbo handler still accesses rmid_ptrs[]
+	 * while resctrl is unmounted, so keep using the same array until
+	 * resctrl_exit().
+	 */
+	if (rmid_ptrs) {
+		rebuild_rmid_decoding(idx_limit);
+		return 0;
+	}
+
 	rmid_ptrs = kzalloc_objs(struct rmid_entry, idx_limit);
 	if (!rmid_ptrs)
 		return -ENOMEM;
