@@ -695,6 +695,49 @@ unmap:
 	munmap(map, size);
 }
 
+static void test_advisor_pages_to_scan_bounds(void)
+{
+	static const char * const attrs[] = {
+		"/sys/kernel/mm/ksm/advisor_min_pages_to_scan",
+		"/sys/kernel/mm/ksm/advisor_max_pages_to_scan",
+	};
+	const char *attr;
+	int fd, i;
+
+	for (i = 0; i < ARRAY_SIZE(attrs); i++) {
+		attr = attrs[i];
+		fd = open(attr, O_RDWR);
+		if (fd < 0) {
+			ksft_test_result_skip("opening %s failed\n", attr);
+			return;
+		}
+
+		/*
+		 * Zero would stop ksmd for good, a value not fitting the
+		 * unsigned int pages_to_scan truncates to it.
+		 */
+		if (write(fd, "0", 1) != -1 || errno != EINVAL) {
+			ksft_test_result_fail("%s accepted zero\n", attr);
+			goto out;
+		}
+		if (write(fd, "4294967296", 10) != -1 || errno != EINVAL) {
+			ksft_test_result_fail("%s accepted a value above UINT_MAX\n",
+					      attr);
+			goto out;
+		}
+		if (write(fd, "4096", 4) != 4) {
+			ksft_test_result_fail("%s rejected a valid value\n", attr);
+			goto out;
+		}
+		close(fd);
+	}
+
+	ksft_test_result_pass("advisor pages_to_scan bounds are enforced\n");
+	return;
+out:
+	close(fd);
+}
+
 static void init_global_file_handles(void)
 {
 	mem_fd = open("/proc/self/mem", O_RDWR);
@@ -720,7 +763,7 @@ static void init_global_file_handles(void)
 
 int main(int argc, char **argv)
 {
-	unsigned int tests = 9;
+	unsigned int tests = 10;
 	int err;
 
 	if (argc > 1 && !strcmp(argv[1], FORK_EXEC_CHILD_PRG_NAME)) {
@@ -753,6 +796,7 @@ int main(int argc, char **argv)
 	test_prctl_fork_exec();
 	test_prctl_unmerge();
 	test_fork_ksm_merging_page_count();
+	test_advisor_pages_to_scan_bounds();
 
 	err = ksft_get_fail_cnt();
 	if (err)
