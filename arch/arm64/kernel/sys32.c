@@ -118,6 +118,10 @@ COMPAT_SYSCALL_DEFINE6(aarch32_fallocate, int, fd, int, mode,
 #define __SYSCALL(nr, sym)	asmlinkage long __arm64_##sym(const struct pt_regs *);
 #include <asm/syscall_table_32.h>
 
+/*
+ * The table is retained for completeness, but is no longer used to dispatch
+ * system calls and its entries are not valid indirect branch targets.
+ */
 #undef __SYSCALL
 #define __SYSCALL(nr, sym)	[nr] = __arm64_##sym,
 
