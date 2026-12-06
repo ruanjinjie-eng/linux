@@ -10,10 +10,15 @@
 #include <linux/err.h>
 
 typedef long (*syscall_fn_t)(const struct pt_regs *regs);
+typedef long (*syscall_call_t)(const struct pt_regs *regs, unsigned int nr);
+
+/* Direct system call dispatch; sys_call_table[] is retained for tracing. */
+noinstr long arm64_sys_call(const struct pt_regs *regs, unsigned int nr);
 
 extern const syscall_fn_t sys_call_table[];
 
 #ifdef CONFIG_COMPAT
+noinstr long arm64_compat_sys_call(const struct pt_regs *regs, unsigned int nr);
 extern const syscall_fn_t compat_sys_call_table[];
 #endif
 
