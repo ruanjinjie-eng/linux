@@ -2,9 +2,13 @@
 
 #include <linux/compiler.h>
 #include <linux/context_tracking.h>
+#include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/init.h>
+#include <linux/kthread.h>
 #include <linux/ptrace.h>
 #include <linux/randomize_kstack.h>
+#include <linux/string.h>
 #include <linux/syscalls.h>
 
 #include <asm/debug-monitors.h>
@@ -181,3 +185,25 @@ void do_el0_svc_compat(struct pt_regs *regs)
 		       arm64_compat_sys_call);
 }
 #endif
+
+/* Temporary test scaffolding, not for upstream. */
+static int bti_selftest_thread(void *unused)
+{
+	typedef long (*fn_t)(const struct pt_regs *);
+	fn_t volatile fn = (fn_t)__arm64_sys_ni_syscall;
+
+	pr_info("BTI-TEST: indirect call to %ps\n", (void *)fn);
+	fn(NULL);
+	pr_info("BTI-TEST: FAIL: indirect call survived\n");
+	return 0;
+}
+
+static int __init bti_selftest_init(void)
+{
+	if (!strstr(saved_command_line, "btitest=crash"))
+		return 0;
+	kthread_run(bti_selftest_thread, NULL, "bti-selftest");
+	msleep(1000);
+	return 0;
+}
+late_initcall(bti_selftest_init);
