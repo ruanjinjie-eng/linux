@@ -457,6 +457,8 @@ struct mpam_resctrl_res {
 	struct mpam_class	*class;
 	struct rdt_resource	resctrl_res;
 	bool			cdp_enabled;
+	/* The resource was set up with controls; CDP does not clear it. */
+	bool			ctrl_capable;
 };
 
 struct mpam_resctrl_mon {

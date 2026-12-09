@@ -1290,6 +1290,8 @@ static int mpam_resctrl_control_init(struct mpam_resctrl_res *res)
 		return -EINVAL;
 	}
 
+	res->ctrl_capable = true;
+
 	return 0;
 }
 
@@ -1685,7 +1687,8 @@ mpam_resctrl_alloc_domain(unsigned int cpu, struct mpam_resctrl_res *res)
 	if (!dom)
 		return ERR_PTR(-ENOMEM);
 
-	if (r->alloc_capable) {
+	/* The domain keeps its controls while CDP hides them from resctrl. */
+	if (res->ctrl_capable) {
 		dom->ctrl_comp = ctrl_comp;
 
 		ctrl_d = &dom->resctrl_ctrl_dom;
@@ -1745,7 +1748,7 @@ mpam_resctrl_alloc_domain(unsigned int cpu, struct mpam_resctrl_res *res)
 	return dom;
 
 offline_ctrl_domain:
-	if (r->alloc_capable) {
+	if (res->ctrl_capable) {
 		mpam_resctrl_offline_domain_hdr(cpu, &ctrl_d->hdr);
 		resctrl_offline_ctrl_domain(r, ctrl_d);
 	}
@@ -1824,7 +1827,7 @@ int mpam_resctrl_online_cpu(unsigned int cpu)
 			if (IS_ERR(dom))
 				return PTR_ERR(dom);
 		} else {
-			if (r->alloc_capable) {
+			if (dom->ctrl_comp) {
 				struct rdt_ctrl_domain *ctrl_d = &dom->resctrl_ctrl_dom;
 
 				mpam_resctrl_online_domain_hdr(cpu, &ctrl_d->hdr);
@@ -1864,7 +1867,7 @@ void mpam_resctrl_offline_cpu(unsigned int cpu)
 		if (WARN_ON_ONCE(!dom))
 			continue;
 
-		if (r->alloc_capable) {
+		if (dom->ctrl_comp) {
 			ctrl_d = &dom->resctrl_ctrl_dom;
 			ctrl_dom_empty = mpam_resctrl_offline_domain_hdr(cpu, &ctrl_d->hdr);
 			if (ctrl_dom_empty)
