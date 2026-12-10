@@ -287,6 +287,8 @@ next:
 			goto next;
 		}
 	}
+	rdt_last_cmd_printf("Unknown or offline domain '%lu' for schema %s\n",
+			    dom_id, s->name);
 	return -EINVAL;
 }
 
