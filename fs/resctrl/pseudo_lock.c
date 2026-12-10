@@ -580,7 +580,7 @@ int rdtgroup_locksetup_exit(struct rdtgroup *rdtgrp)
 	if (resctrl_arch_mon_capable()) {
 		ret = alloc_rmid(rdtgrp->closid);
 		if (ret < 0) {
-			rdt_last_cmd_puts("Out of RMIDs\n");
+			rdt_last_cmd_rmid_alloc_error(ret);
 			return ret;
 		}
 		rdtgrp->mon.rmid = ret;

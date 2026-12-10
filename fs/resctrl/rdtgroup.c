@@ -115,6 +115,15 @@ void rdt_last_cmd_printf(const char *fmt, ...)
 	va_end(ap);
 }
 
+/* Map alloc_rmid()'s shortage to the retry hint shown in last_cmd_status. */
+void rdt_last_cmd_rmid_alloc_error(int err)
+{
+	if (err == -EBUSY)
+		rdt_last_cmd_puts("Out of RMIDs\n");
+	else
+		rdt_last_cmd_puts("No RMID available for this group\n");
+}
+
 void rdt_staged_configs_clear(void)
 {
 	struct rdt_ctrl_domain *dom;
@@ -3948,7 +3957,7 @@ static int mkdir_rdt_prepare_rmid_alloc(struct rdtgroup *rdtgrp)
 
 	ret = alloc_rmid(rdtgrp->closid);
 	if (ret < 0) {
-		rdt_last_cmd_puts("Out of RMIDs\n");
+		rdt_last_cmd_rmid_alloc_error(ret);
 		return ret;
 	}
 	rdtgrp->mon.rmid = ret;

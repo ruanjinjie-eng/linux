@@ -334,6 +334,8 @@ void rdt_last_cmd_puts(const char *s);
 __printf(1, 2)
 void rdt_last_cmd_printf(const char *fmt, ...);
 
+void rdt_last_cmd_rmid_alloc_error(int err);
+
 struct rdtgroup *rdtgroup_kn_lock_live(struct kernfs_node *kn);
 void rdtgroup_kn_unlock(struct kernfs_node *kn);
 bool info_kn_lock(struct kernfs_node *kn);
