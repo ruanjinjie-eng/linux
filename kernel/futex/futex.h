@@ -364,6 +364,45 @@ static inline void futex_hb_waiters_dec(struct futex_hash_bucket *hb)
 #endif
 }
 
+/*
+ * Number of tasks queued on shared futexes; futex_wake() reads it to skip
+ * resolving the key with nothing to wake. The increment must be ordered
+ * before the waiter re-reads the futex value, either by a following full
+ * barrier such as the one in futex_hb_waiters_inc() or an explicit one;
+ * that barrier is (A'), paired with the read barrier (B') in
+ * futex_shared_waiters_pending().
+ */
+extern atomic_t futex_shared_waiters;
+
+static inline void futex_shared_waiters_inc(union futex_key *key)
+{
+#ifdef CONFIG_SMP
+	if (futex_key_is_private(key))
+		return;
+	atomic_inc(&futex_shared_waiters);
+#endif
+}
+
+static inline void futex_shared_waiters_dec(union futex_key *key)
+{
+#ifdef CONFIG_SMP
+	if (futex_key_is_private(key))
+		return;
+	atomic_dec(&futex_shared_waiters);
+#endif
+}
+
+static inline bool futex_shared_waiters_pending(void)
+{
+#ifdef CONFIG_SMP
+	/* Full barrier (B'), paired with (A'). */
+	smp_mb();
+	return atomic_read(&futex_shared_waiters) != 0;
+#else
+	return true;
+#endif
+}
+
 static inline int futex_hb_waiters_pending(struct futex_hash_bucket *hb)
 {
 #ifdef CONFIG_SMP
@@ -381,8 +420,8 @@ extern void futex_q_lock(struct futex_q *q, struct futex_hash_bucket *hb)
 	__acquires(&hb->lock)
 	__acquires(q->lock_ptr);
 
-extern void futex_q_unlock(struct futex_hash_bucket *hb)
-	__releases(&hb->lock);
+extern void futex_q_unlock(struct futex_q *q)
+	__releases(&q->lock_ptr);
 
 extern int futex_lock_pi_atomic(u32 __user *uaddr, struct futex_hash_bucket *hb,
 				union futex_key *key,

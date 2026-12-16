@@ -76,6 +76,20 @@ static inline
 void requeue_futex(struct futex_q *q, struct futex_hash_bucket *hb1,
 		   struct futex_hash_bucket *hb2, union futex_key *key2)
 {
+	bool was_shared = !futex_key_is_private(&q->key);
+	bool is_shared = !futex_key_is_private(key2);
+
+	/*
+	 * Count a waiter entering the shared domain before it becomes
+	 * visible on the target bucket (barrier (A')), and one leaving after
+	 * it is detached from the source bucket, so the count never reads
+	 * zero while a shared waiter is queued.
+	 */
+	if (!was_shared && is_shared) {
+		futex_shared_waiters_inc(key2);
+		/* Full barrier (A'), paired with (B'). */
+		smp_mb__after_atomic();
+	}
 
 	/*
 	 * If key1 and key2 hash to the same bucket, no need to
@@ -93,6 +107,10 @@ void requeue_futex(struct futex_q *q, struct futex_hash_bucket *hb1,
 		 * replaced. Therefore we avoid put(hb1)+get(hb2) here.
 		 */
 	}
+
+	if (was_shared && !is_shared)
+		futex_shared_waiters_dec(&q->key);
+
 	q->key = *key2;
 }
 
@@ -240,8 +258,9 @@ void requeue_pi_wake_futex(struct futex_q *q, union futex_key *key,
 {
 	struct task_struct *task;
 
-	q->key = *key;
+	/* Keep the old key until __futex_unqueue() drops its waiter count. */
 	__futex_unqueue(q);
+	q->key = *key;
 
 	WARN_ON(!q->rt_waiter);
 	q->rt_waiter = NULL;
@@ -330,6 +349,7 @@ futex_proxy_trylock_atomic(u32 __user *pifutex, struct futex_hash_bucket *hb1,
 	if (!futex_requeue_pi_prepare(top_waiter, NULL)) {
 		plist_del(&top_waiter->list, &hb1->chain);
 		futex_hb_waiters_dec(hb1);
+		futex_shared_waiters_dec(&top_waiter->key);
 		return -EAGAIN;
 	}
 
@@ -743,6 +763,7 @@ int handle_early_requeue_pi_wakeup(struct futex_hash_bucket *hb,
 		WARN_ON_ONCE(&hb->lock != q->lock_ptr);
 		plist_del(&q->list, &hb->chain);
 		futex_hb_waiters_dec(hb);
+		futex_shared_waiters_dec(&q->key);
 	}
 
 	/* Handle spurious wakeups gracefully */

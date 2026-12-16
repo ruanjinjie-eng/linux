@@ -1037,7 +1037,7 @@ retry_private:
 				 *   exit to complete.
 				 * - EAGAIN: The user space value changed.
 				 */
-				futex_q_unlock(hb);
+				futex_q_unlock(&q);
 				__release(q.lock_ptr);
 				/*
 				 * Handle the case where the owner is in the middle of
@@ -1162,12 +1162,12 @@ no_block:
 		goto out;
 
 out_unlock_put_key:
-		futex_q_unlock(hb);
+		futex_q_unlock(&q);
 		__release(q.lock_ptr);
 		goto out;
 
 uaddr_faulted:
-		futex_q_unlock(hb);
+		futex_q_unlock(&q);
 		__release(q.lock_ptr);
 
 		ret = fault_in_user_writeable(uaddr);
