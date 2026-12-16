@@ -59,6 +59,8 @@ static u32 __futex_mask __ro_after_init;
 static u32 __futex_shift __ro_after_init;
 static struct futex_hash_bucket **__futex_queues __ro_after_init;
 
+atomic_t futex_shared_waiters = ATOMIC_INIT(0);
+
 static __always_inline struct futex_hash_bucket **futex_queues(void)
 {
 	return runtime_const_ptr(__futex_queues);
@@ -826,6 +828,7 @@ void __futex_unqueue(struct futex_q *q)
 	hb = container_of(q->lock_ptr, struct futex_hash_bucket, lock);
 	plist_del(&q->list, &hb->chain);
 	futex_hb_waiters_dec(hb);
+	futex_shared_waiters_dec(&q->key);
 }
 
 /* The key must be already stored in q->key. */
@@ -840,6 +843,7 @@ void futex_q_lock(struct futex_q *q, struct futex_hash_bucket *hb)
 	 * occurred and we don't end up adding the task to the list.
 	 */
 	futex_hb_waiters_inc(hb); /* implies smp_mb(); (A) */
+	futex_shared_waiters_inc(&q->key);
 
 	q->lock_ptr = &hb->lock;
 
@@ -847,9 +851,13 @@ void futex_q_lock(struct futex_q *q, struct futex_hash_bucket *hb)
 	__acquire(q->lock_ptr);
 }
 
-void futex_q_unlock(struct futex_hash_bucket *hb)
+void futex_q_unlock(struct futex_q *q)
 {
+	struct futex_hash_bucket *hb =
+		container_of(q->lock_ptr, struct futex_hash_bucket, lock);
+
 	futex_hb_waiters_dec(hb);
+	futex_shared_waiters_dec(&q->key);
 	spin_unlock(&hb->lock);
 }
 

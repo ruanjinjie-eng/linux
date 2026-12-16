@@ -185,6 +185,18 @@ int futex_wake(u32 __user *uaddr, unsigned int flags, void __user *pop, int nr_w
 	if (!bitset)
 		return -EINVAL;
 
+	/*
+	 * With no shared waiters there is nothing to wake, so skip the
+	 * shared key resolution and its pin_user_page() and folio walk. The
+	 * (A')/(B') barriers order this zero read against a new waiter's
+	 * value re-read, like the hb->waiters check below.
+	 */
+	if ((flags & FLAGS_SHARED) && !futex_shared_waiters_pending()) {
+		if (!futex_robust_unlock(uaddr, flags, pop))
+			return -EFAULT;
+		return 0;
+	}
+
 	ret = get_futex_key(uaddr, flags, &key, FUTEX_READ);
 	if (unlikely(ret != 0))
 		return ret;
@@ -491,7 +503,7 @@ retry:
 				continue;
 			}
 
-			futex_q_unlock(hb);
+			futex_q_unlock(q);
 			__release(q->lock_ptr);
 		}
 		__set_current_state(TASK_RUNNING);
@@ -659,7 +671,7 @@ retry_private:
 		ret = futex_get_value_locked(&uval, uaddr);
 
 		if (ret) {
-			futex_q_unlock(hb);
+			futex_q_unlock(q);
 			__release(q->lock_ptr);
 
 			ret = get_user(uval, uaddr);
@@ -673,13 +685,13 @@ retry_private:
 		}
 
 		if (uval != val) {
-			futex_q_unlock(hb);
+			futex_q_unlock(q);
 			__release(q->lock_ptr);
 			return -EWOULDBLOCK;
 		}
 
 		if (key2 && futex_match(&q->key, key2)) {
-			futex_q_unlock(hb);
+			futex_q_unlock(q);
 			__release(q->lock_ptr);
 			return -EINVAL;
 		}
