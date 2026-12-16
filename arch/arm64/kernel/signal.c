@@ -315,10 +315,9 @@ static int read_fpsimd_context(struct user_fpsimd_state *fpsimd,
 
 static int restore_fpsimd_context(struct user_ctxs *user)
 {
-	struct user_fpsimd_state fpsimd;
 	int err;
 
-	err = read_fpsimd_context(&fpsimd, user);
+	err = read_fpsimd_context(&current->thread.uw.fpsimd_state, user);
 	if (err)
 		return err;
 
@@ -326,8 +325,6 @@ static int restore_fpsimd_context(struct user_ctxs *user)
 	current->thread.svcr &= ~SVCR_SM_MASK;
 	current->thread.fp_type = FP_STATE_FPSIMD;
 
-	/* load the hardware registers from the fpsimd_state structure */
-	fpsimd_update_current_state(&fpsimd);
 	return 0;
 }
 
@@ -431,7 +428,6 @@ static int restore_sve_fpsimd_context(struct user_ctxs *user)
 {
 	int err = 0;
 	unsigned int vl, vq;
-	struct user_fpsimd_state fpsimd;
 	u16 user_vl, flags;
 	bool fpsimd_only;
 	bool sm;
@@ -516,12 +512,12 @@ static int restore_sve_fpsimd_context(struct user_ctxs *user)
 	if (err)
 		return -EFAULT;
 
-	err = read_fpsimd_context(&fpsimd, user);
+	err = read_fpsimd_context(&current->thread.uw.fpsimd_state, user);
 	if (err)
 		return err;
 
 	/* Merge the FPSIMD registers into the SVE state */
-	fpsimd_update_current_state(&fpsimd);
+	fpsimd_sync_to_effective_state(current);
 
 	return 0;
 }
@@ -1020,8 +1016,6 @@ static int restore_sigframe(struct pt_regs *regs,
 	 */
 	forget_syscall(regs);
 
-	fpsimd_save_and_flush_current_state();
-
 	err |= !valid_user_regs(&regs->user_regs, current);
 	if (err == 0)
 		err = parse_user_sigframe(&user, sf);
@@ -1029,6 +1023,13 @@ static int restore_sigframe(struct pt_regs *regs,
 	if (err == 0 && system_supports_fpsimd()) {
 		if (!user.fpsimd)
 			return -EINVAL;
+
+		/*
+		 * The live registers hold the handler's state, which the
+		 * restore below replaces; discard it without saving so
+		 * preemption cannot store it over the restored state.
+		 */
+		fpsimd_flush_current_state();
 
 		if (user.sve)
 			err = restore_sve_fpsimd_context(&user);

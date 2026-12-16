@@ -762,6 +762,20 @@ void fpsimd_sync_from_effective_state(struct task_struct *task)
 }
 
 /*
+ * Ensure that the task's currently effective SVE state is up to date with
+ * respect to task->thread.uw.fpsimd_state, preserving any SVE state
+ * outside the FPSIMD subset.
+ *
+ * The task's FPSIMD/SVE/SME state must not be subject to concurrent
+ * manipulation.
+ */
+void fpsimd_sync_to_effective_state(struct task_struct *task)
+{
+	if (task->thread.fp_type == FP_STATE_SVE)
+		fpsimd_to_sve(task);
+}
+
+/*
  * Ensure that the task's currently effective FPSIMD/SVE state is up to date
  * with respect to task->thread.uw.fpsimd_state, zeroing any effective
  * non-FPSIMD (S)SVE state.
@@ -1781,16 +1795,6 @@ void fpsimd_restore_current_state(void)
 	put_cpu_fpsimd_context();
 }
 
-void fpsimd_update_current_state(struct user_fpsimd_state const *state)
-{
-	if (WARN_ON(!system_supports_fpsimd()))
-		return;
-
-	current->thread.uw.fpsimd_state = *state;
-	if (current->thread.fp_type == FP_STATE_SVE)
-		fpsimd_to_sve(current);
-}
-
 /*
  * Invalidate live CPU copies of task t's FPSIMD state
  *
@@ -1827,6 +1831,20 @@ void fpsimd_save_and_flush_current_state(void)
 	get_cpu_fpsimd_context();
 	fpsimd_save_user_state();
 	fpsimd_flush_task_state(current);
+	put_cpu_fpsimd_context();
+}
+
+/*
+ * Drop the live CPU registers without saving them, for callers that
+ * replace the saved state before returning to userspace.
+ */
+void fpsimd_flush_current_state(void)
+{
+	if (!system_supports_fpsimd())
+		return;
+
+	get_cpu_fpsimd_context();
+	fpsimd_flush_cpu_state();
 	put_cpu_fpsimd_context();
 }
 
