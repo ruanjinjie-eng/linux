@@ -60,6 +60,37 @@ one of the following happens:
 
 An example of how to use the interface can be found at ``tools/testing/selftests/futex/functional/futex_waitv.c``.
 
+``futex_swap()``
+----------------
+
+Wake a waiter on one futex and wait on another::
+
+  futex_swap(struct futex_waitv *waiters, unsigned int flags,
+             struct timespec *timeout, clockid_t clockid)
+
+``waiters`` points to exactly two entries. The first, ``waiters[0]``, names
+the futex to wake a waiter on; its ``val`` is ignored. The second,
+``waiters[1]``, names the futex to wait on and carries the expected value in
+``val``. The ``flags`` argument of the syscall needs to be 0.
+
+A thread that hands a CPU to another one first wakes that thread and then
+sleeps until the thread wakes it back. This call does both in one step: it
+wakes at most one non-PI waiter queued on ``waiters[0].uaddr`` and then blocks
+as ``futex_wait()`` would on ``waiters[1].uaddr`` while it holds
+``waiters[1].val``. The woken waiter is placed on the caller's CPU, because
+the caller is about to sleep there and the cache is still warm.
+
+The wake happens first and unconditionally, so a failed wait does not undo it.
+The wait returns ``-EWOULDBLOCK`` when ``waiters[1].uaddr`` does not hold
+``waiters[1].val``, ``-ETIMEDOUT`` when the timeout expires, and ``-EINTR``
+when a signal arrives; the call is not restarted after a signal, because a
+restart would wake a second waiter. The two entries may name the same futex,
+so a caller can hand the CPU over and then sleep on the same word.
+
+Unlike the other futex2 calls, ``waiters`` must hold exactly two entries.
+
+An example of how to use the interface can be found at ``tools/testing/selftests/futex/functional/futex_swap.c``.
+
 Timeout
 -------
 

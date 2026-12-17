@@ -477,6 +477,68 @@ SYSCALL_DEFINE4(futex_requeue,
 			     nr_wake, nr_requeue, &cmpval, 0);
 }
 
+/*
+ * sys_futex_swap - Wake a waiter on one futex and wait on another
+ * @waiters:	array describing the futex to wake and the futex to wait on
+ * @flags:	unused
+ * @timeout:	optional absolute timeout for the wait
+ * @clockid:	clock used for @timeout, realtime or monotonic
+ *
+ * A thread that hands a CPU to another one first wakes that thread and then
+ * sleeps until the thread wakes it back. This call does both in one step:
+ * waiters[0] is the futex to wake a waiter on, waiters[1] is the futex to
+ * wait on with waiters[1].val as the expected value. The woken waiter is
+ * placed on the caller's CPU, because the caller sleeps right away.
+ *
+ * The wake happens first and unconditionally, so a failed wait does not undo
+ * it. A signal interrupts the wait with -EINTR and the call is not restarted,
+ * because a restart would wake a second waiter. Both entries may name the
+ * same futex, so a caller can hand the CPU over and then sleep on the same
+ * word.
+ */
+
+SYSCALL_DEFINE4(futex_swap,
+		struct futex_waitv __user *, waiters,
+		unsigned int, flags,
+		struct __kernel_timespec __user *, timeout,
+		clockid_t, clockid)
+{
+	struct hrtimer_sleeper to;
+	struct futex_vector futexes[2];
+	int ret;
+
+	if (flags)
+		return -EINVAL;
+
+	if (!waiters)
+		return -EINVAL;
+
+	ret = futex_parse_waitv(futexes, waiters, 2, futex_wake_mark, NULL);
+	if (ret)
+		return ret;
+
+	/*
+	 * Both halves share a single wait, so the flags of the two entries
+	 * have to agree, like sys_futex_requeue() requires.
+	 */
+	if (futexes[0].w.flags != futexes[1].w.flags)
+		return -EINVAL;
+
+	if (timeout)
+		ret = futex2_setup_timeout(timeout, clockid, &to);
+	if (ret)
+		return ret;
+
+	ret = futex_swap(u64_to_user_ptr(futexes[0].w.uaddr), futexes[0].w.flags,
+			 futexes[1].w.val, timeout ? &to : NULL,
+			 u64_to_user_ptr(futexes[1].w.uaddr));
+
+	if (timeout)
+		futex2_destroy_timeout(&to);
+
+	return ret;
+}
+
 #ifdef CONFIG_COMPAT
 COMPAT_SYSCALL_DEFINE2(set_robust_list, struct compat_robust_list_head __user *, head,
 		       compat_size_t, len)
