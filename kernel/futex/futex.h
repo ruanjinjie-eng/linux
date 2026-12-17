@@ -507,6 +507,9 @@ extern int futex_wait_multiple(struct futex_vector *vs, unsigned int count,
 extern int futex_wake(u32 __user *uaddr, unsigned int flags, void __user *pop,
 		      int nr_wake, u32 bitset);
 
+extern int futex_swap(u32 __user *uaddr, unsigned int flags, u32 val,
+		      ktime_t *abs_time, u32 __user *uaddr2);
+
 extern int futex_wake_op(u32 __user *uaddr1, unsigned int flags,
 			 u32 __user *uaddr2, int nr_wake, int nr_wake2, int op);
 

@@ -22,6 +22,13 @@
 #define FUTEX_WAIT_REQUEUE_PI	11
 #define FUTEX_CMP_REQUEUE_PI	12
 #define FUTEX_LOCK_PI2		13
+/*
+ * FUTEX_SWAP (op 14): wake at most one non-PI waiter on uaddr, then wait
+ * on uaddr2 expecting val as FUTEX_WAIT would. uaddr2 is the 5th syscall
+ * argument and must differ from uaddr; the timeout is relative. The wake
+ * happens before the wait and the call is not restartable.
+ */
+#define FUTEX_SWAP		14
 
 #define FUTEX_PRIVATE_FLAG	128
 #define FUTEX_CLOCK_REALTIME	256
