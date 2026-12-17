@@ -38,6 +38,9 @@ typedef volatile u_int32_t futex_t;
 #ifndef FUTEX_CMP_REQUEUE_PI
 #define FUTEX_CMP_REQUEUE_PI		12
 #endif
+#ifndef FUTEX_SWAP
+#define FUTEX_SWAP			14
+#endif
 #ifndef FUTEX_ROBUST_UNLOCK
 #define FUTEX_ROBUST_UNLOCK		512
 #endif
@@ -116,6 +119,19 @@ static inline int
 futex_wake(futex_t *uaddr, int nr_wake, int opflags)
 {
 	return futex(uaddr, FUTEX_WAKE, nr_wake, NULL, NULL, 0, opflags);
+}
+
+/**
+ * futex_swap() - wake one waiter on uaddr and wait on uaddr2
+ * @val:	expected value of uaddr2
+ * @timeout:	relative timeout for the wait
+ * @uaddr2:	the futex to wait on after the wake
+ */
+static inline int
+futex_swap(futex_t *uaddr, futex_t val, struct timespec *timeout,
+	   futex_t *uaddr2, int opflags)
+{
+	return futex(uaddr, FUTEX_SWAP, val, timeout, uaddr2, 0, opflags);
 }
 
 /**
