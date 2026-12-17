@@ -4647,6 +4647,15 @@ int wake_up_state(struct task_struct *p, unsigned int state)
 }
 
 /*
+ * Wake @p on the current CPU: the caller is about to sleep right after
+ * (FUTEX_SWAP handoff), so the wakee can reuse this CPU with a warm cache.
+ */
+int wake_up_on_current_cpu(struct task_struct *p)
+{
+	return try_to_wake_up(p, TASK_NORMAL, WF_CURRENT_CPU);
+}
+
+/*
  * Perform scheduler related setup for a newly forked process p.
  * p is forked by current.
  *

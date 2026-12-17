@@ -249,6 +249,105 @@ int futex_wake(u32 __user *uaddr, unsigned int flags, void __user *pop, int nr_w
 	return ret;
 }
 
+/**
+ * futex_swap() - Wake a waiter on @uaddr and wait on @uaddr2
+ * @uaddr:	the futex to wake a waiter on
+ * @flags:	futex flags (e.g. FLAGS_SHARED), applied to both futexes
+ * @val:	the expected value of @uaddr2
+ * @to:		the prepared hrtimer_sleeper, or NULL for no timeout
+ * @uaddr2:	the futex to wait on after the wake
+ *
+ * Wake at most one non-PI waiter on @uaddr, placing it on the current
+ * CPU with WF_CURRENT_CPU, then wait on @uaddr2 as FUTEX_WAIT(@uaddr2,
+ * @val) would. The wake half runs first and unconditionally, so a failing
+ * wait half does not undo it. The wait is not restartable on a signal,
+ * because a restart would wake a second waiter. @uaddr and @uaddr2 may be
+ * the same futex, which lets a caller hand the CPU to a waiter and then
+ * sleep on the same word.
+ *
+ * Return: 0 when the wait completed, -EWOULDBLOCK if @uaddr2 does not
+ * hold @val, -ETIMEDOUT, -EINTR, -EFAULT, or -EINVAL if the matching
+ * waiter on @uaddr has PI state.
+ */
+int futex_swap(u32 __user *uaddr, unsigned int flags, u32 val,
+	       struct hrtimer_sleeper *to, u32 __user *uaddr2)
+{
+	union futex_key key = FUTEX_KEY_INIT;
+	struct futex_q q = futex_q_init;
+	int ret;
+
+	/*
+	 * Wake half: skip uaddr's key when no shared waiter exists, as in
+	 * futex_wake().
+	 */
+	if (!(flags & FLAGS_SHARED) || futex_shared_waiters_pending()) {
+		struct task_struct *wakee = NULL;
+		int ret2;
+
+		ret = get_futex_key(uaddr, flags, &key, FUTEX_READ);
+		if (ret)
+			return ret;
+
+		CLASS(hbr, hbr)(&key);
+		auto hb = hbr.hb;
+
+		if (futex_hb_waiters_pending(hb)) {
+			struct futex_q *this, *next;
+
+			ret2 = 0;
+			spin_lock(&hb->lock);
+			plist_for_each_entry_safe(this, next, &hb->chain, list) {
+				struct task_struct *p;
+
+				if (!futex_match(&this->key, &key))
+					continue;
+				if (this->pi_state || this->rt_waiter) {
+					ret2 = -EINVAL;
+					break;
+				}
+				p = this->task;
+				get_task_struct(p);
+				if (__futex_wake_mark(this))
+					wakee = p;
+				else
+					put_task_struct(p);
+				break;
+			}
+			spin_unlock(&hb->lock);
+			if (ret2)
+				return ret2;
+		}
+
+		if (wakee) {
+			wake_up_on_current_cpu(wakee);
+			put_task_struct(wakee);
+		}
+	}
+
+	/* Wait half: FUTEX_WAIT(uaddr2, val) without restart handling. */
+	q.bitset = FUTEX_BITSET_MATCH_ANY;
+
+retry:
+	ret = futex_wait_setup(uaddr2, val, flags, &q, NULL, current);
+	if (ret)
+		return ret;
+
+	futex_do_wait(&q, to);
+
+	/* If we were woken (and unqueued), we succeeded. */
+	if (!futex_unqueue(&q))
+		return 0;
+
+	if (to && !hrtimer_sleeper_task_get(to))
+		return -ETIMEDOUT;
+
+	if (!signal_pending(current))
+		goto retry;
+
+	/* Not restartable: the wake half already happened. */
+	return -EINTR;
+}
+
 static int futex_atomic_op_inuser(unsigned int encoded_op, u32 __user *uaddr)
 {
 	unsigned int op =	  (encoded_op & 0x70000000) >> 28;
