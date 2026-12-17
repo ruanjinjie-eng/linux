@@ -11,6 +11,7 @@
 #include <linux/cacheinfo.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errname.h>
 #include <linux/errno.h>
@@ -1662,7 +1663,6 @@ int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 {
 	int err;
 	struct mon_read arg;
-	u64 wait_jiffies = 0;
 	struct mpam_class *class = comp->class;
 	struct mpam_props *cprops = &class->props;
 
@@ -1686,10 +1686,7 @@ int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 
 	err = _msmon_read(comp, &arg);
 	if (err == -EBUSY && class->nrdy_usec)
-		wait_jiffies = usecs_to_jiffies(class->nrdy_usec);
-
-	while (wait_jiffies)
-		wait_jiffies = schedule_timeout_uninterruptible(wait_jiffies);
+		fsleep(class->nrdy_usec);
 
 	if (err == -EBUSY) {
 		arg = (struct mon_read) {
