@@ -348,6 +348,23 @@ retry:
 	return -EINTR;
 }
 
+/*
+ * In-kernel park and wake on a shared futex: the ring page is mapped
+ * shared by the dispatched task and the supervisor, so the futexes are
+ * never private.
+ */
+int futex_kernel_wait(u32 __user *uaddr, u32 expected)
+{
+	return futex_wait(uaddr, FLAGS_SHARED, expected, NULL,
+			  FUTEX_BITSET_MATCH_ANY);
+}
+
+int futex_kernel_wake(u32 __user *uaddr, int nr)
+{
+	return futex_wake(uaddr, FLAGS_SHARED, NULL, nr,
+			  FUTEX_BITSET_MATCH_ANY);
+}
+
 static int futex_atomic_op_inuser(unsigned int encoded_op, u32 __user *uaddr)
 {
 	unsigned int op =	  (encoded_op & 0x70000000) >> 28;

@@ -81,6 +81,8 @@ void futex_exec_done(struct task_struct *tsk);
 long do_futex(u32 __user *uaddr, int op, u32 val, ktime_t *timeout,
 	      u32 __user *uaddr2, u32 val2, u32 val3);
 int futex_hash_prctl(unsigned long arg2, unsigned long arg3, unsigned long arg4);
+int futex_kernel_wait(u32 __user *uaddr, u32 expected);
+int futex_kernel_wake(u32 __user *uaddr, int nr);
 
 #ifdef CONFIG_FUTEX_PRIVATE_HASH
 int futex_hash_allocate_default(void);
@@ -104,6 +106,8 @@ static inline int futex_hash_prctl(unsigned long arg2, unsigned long arg3, unsig
 {
 	return -EINVAL;
 }
+static inline int futex_kernel_wait(u32 __user *uaddr, u32 expected) { return -EOPNOTSUPP; }
+static inline int futex_kernel_wake(u32 __user *uaddr, int nr) { return -EOPNOTSUPP; }
 static inline int futex_hash_allocate_default(void) { return 0; }
 static inline int futex_hash_free(struct mm_struct *mm) { return 0; }
 #endif /* !CONFIG_FUTEX */
