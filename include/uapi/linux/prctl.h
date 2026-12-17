@@ -273,6 +273,14 @@ struct prctl_mm_map {
 # define PR_SYS_DISPATCH_INCLUSIVE_ON	2
 /* Legacy name for backwards compatibility */
 # define PR_SYS_DISPATCH_ON		PR_SYS_DISPATCH_EXCLUSIVE_ON
+/*
+ * Dispatch intercepted syscalls through a shared struct sud_ring page
+ * (include/uapi/linux/syscall_user_dispatch.h) instead of raising SIGSYS.
+ * arg5 points to the page; one page serves one task. The offset and len
+ * arguments delimit the range that is not dispatched, as for
+ * PR_SYS_DISPATCH_ON.
+ */
+# define PR_SYS_DISPATCH_RING		4
 /* The control values for the user space selector when dispatch is enabled */
 # define SYSCALL_DISPATCH_FILTER_ALLOW	0
 # define SYSCALL_DISPATCH_FILTER_BLOCK	1

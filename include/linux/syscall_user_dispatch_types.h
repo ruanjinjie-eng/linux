@@ -4,12 +4,15 @@
 
 #include <linux/types.h>
 
+#include <uapi/linux/syscall_user_dispatch.h>
+
 #ifdef CONFIG_SYSCALL_USER_DISPATCH
 
 struct syscall_user_dispatch {
 	char __user	*selector;
 	unsigned long	offset;
 	unsigned long	len;
+	struct sud_ring __user *ring;	/* PR_SYS_DISPATCH_RING control page */
 	bool		on_dispatch;
 };
 
