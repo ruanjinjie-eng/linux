@@ -29,6 +29,14 @@ struct futex_waitv {
 #define __NR_futex_wait 455
 #endif
 
+#ifndef __NR_futex_requeue
+#define __NR_futex_requeue 456
+#endif
+
+#ifndef __NR_futex_swap
+#define __NR_futex_swap 473
+#endif
+
 #ifndef FUTEX2_SIZE_U32
 #define FUTEX2_SIZE_U32 0x02
 #endif
@@ -105,4 +113,25 @@ static inline bool is_futex_waitv_supported(void)
 	int res = futex_waitv(NULL, 0, 0, &ts, CLOCK_MONOTONIC);
 
 	return !(res < 0 && errno == ENOSYS);
+}
+
+/*
+ * futex2_swap() - wake a waiter on waiters[0] and wait on waiters[1]
+ * @waiters:	two entries: index 0 is the wake target, index 1 the wait
+ *		target, whose @val is the expected value of its @uaddr
+ * @timeout:	absolute timeout for the wait, or NULL
+ * @clockid:	clock id for the timeout
+ */
+static inline int futex2_swap(struct futex_waitv *waiters,
+			      struct timespec *timeout, clockid_t clockid)
+{
+	struct __kernel_timespec ts;
+
+	if (timeout) {
+		ts.tv_sec = timeout->tv_sec;
+		ts.tv_nsec = timeout->tv_nsec;
+	}
+
+	return syscall(__NR_futex_swap, waiters, 0, timeout ? &ts : NULL,
+		       clockid);
 }

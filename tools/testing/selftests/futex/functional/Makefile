@@ -22,6 +22,7 @@ TEST_GEN_PROGS := \
 	futex_wait_uninitialized_heap \
 	futex_wait_private_mapped_file \
 	futex_wait \
+	futex_swap \
 	futex_requeue \
 	futex_priv_hash \
 	futex_numa_mpol \

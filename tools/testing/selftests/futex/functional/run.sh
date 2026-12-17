@@ -41,6 +41,9 @@ echo
 ./futex_wait
 
 echo
+./futex_swap
+
+echo
 ./futex_requeue
 
 echo
