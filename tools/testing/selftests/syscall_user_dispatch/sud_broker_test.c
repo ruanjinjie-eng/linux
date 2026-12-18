@@ -84,6 +84,18 @@ struct broker_regs {
 #define BROKER_IOC_GET_REGS	_IOWR('B', 0x03, struct broker_regs)
 #define BROKER_IOC_SET_REGS	_IOW('B', 0x04, struct broker_regs)
 
+struct broker_addfd {
+	uint64_t	id;
+	uint32_t	flags;
+	uint32_t	srcfd;
+	uint32_t	newfd;
+	uint32_t	newfd_flags;
+};
+
+#define BROKER_ADDFD_FLAG_SETFD	0x1
+#define BROKER_ADDFD_FLAG_SEND	0x2
+#define BROKER_IOC_ADDFD	_IOW('B', 0x05, struct broker_addfd)
+
 #define LOOP_ADDR		0x10000000UL
 #define LOOP_LEN		4096UL
 
@@ -838,6 +850,141 @@ TEST(broker_regs)
 	check.id = ev.id;
 	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_GET_REGS, &check));
 	EXPECT_EQ(ENOENT, errno);
+	unmap_stub();
+	close(fd);
+}
+
+TEST(broker_addfd_send)
+{
+	struct broker_ring *ring;
+	struct broker_event ev;
+	struct broker_addfd addfd, bad;
+	int fd, pfd[2], status, ret;
+	pid_t pid;
+
+	ASSERT_EQ(0, map_stub());
+	ASSERT_EQ(0, pipe(pfd));
+	fd = broker_create(2);
+	ASSERT_GE(fd, 0);
+	ring = broker_map(fd);
+	ASSERT_NE(NULL, ring);
+
+	pid = fork();
+	ASSERT_GE(pid, 0);
+	if (!pid) {
+		char c = 0;
+		long newfd;
+
+		if (arm_broker(fd))
+			_exit(10);
+		newfd = stub(0, 0, 0, 0, 0, 0);
+		disarm_broker();
+		if (newfd < 0)
+			_exit(11);
+		if (!(fcntl((int)newfd, F_GETFD) & FD_CLOEXEC))
+			_exit(12);
+		if (read((int)newfd, &c, 1) != 1)
+			_exit(13);
+		if (c != 'Z')
+			_exit(14);
+		_exit(0);
+	}
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+	EXPECT_EQ((uint32_t)pid, ev.pid);
+
+	addfd.id = ev.id;
+	addfd.flags = BROKER_ADDFD_FLAG_SEND;
+	addfd.srcfd = pfd[0];
+	addfd.newfd = 0;
+	addfd.newfd_flags = O_CLOEXEC;
+	bad = addfd;
+	bad.flags |= 0x4;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_ADDFD, &bad));
+	EXPECT_EQ(EINVAL, errno);
+	bad = addfd;
+	bad.newfd_flags = O_NONBLOCK;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_ADDFD, &bad));
+	EXPECT_EQ(EINVAL, errno);
+	bad = addfd;
+	bad.newfd = 5;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_ADDFD, &bad));
+	EXPECT_EQ(EINVAL, errno);
+	bad = addfd;
+	bad.srcfd = 0x7fffffff;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_ADDFD, &bad));
+	EXPECT_EQ(EBADF, errno);
+	bad = addfd;
+	bad.id = ~0ULL;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_ADDFD, &bad));
+	EXPECT_EQ(ENOENT, errno);
+
+	ret = ioctl(fd, BROKER_IOC_ADDFD, &addfd);
+	ASSERT_GE(ret, 0);
+	EXPECT_EQ(1, write(pfd[1], "Z", 1));
+	ASSERT_EQ(pid, waitpid(pid, &status, 0));
+	EXPECT_TRUE(WIFEXITED(status));
+	EXPECT_EQ(0, WEXITSTATUS(status));
+	EXPECT_EQ(BROKER_FREE, ring->events[0].state);
+	EXPECT_EQ(-1, broker_reply(fd, ev.id, 0));
+	EXPECT_EQ(ENOENT, errno);
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_ADDFD, &addfd));
+	EXPECT_EQ(ENOENT, errno);
+
+	close(pfd[0]);
+	close(pfd[1]);
+	unmap_stub();
+	close(fd);
+}
+
+TEST(broker_addfd_setfd)
+{
+	struct broker_ring *ring;
+	struct broker_event ev;
+	struct broker_addfd addfd;
+	int fd, pfd[2], status, ret;
+	pid_t pid;
+
+	ASSERT_EQ(0, map_stub());
+	ASSERT_EQ(0, pipe(pfd));
+	fd = broker_create(2);
+	ASSERT_GE(fd, 0);
+	ring = broker_map(fd);
+	ASSERT_NE(NULL, ring);
+
+	pid = fork();
+	ASSERT_GE(pid, 0);
+	if (!pid) {
+		char c = 0;
+		long newfd;
+
+		if (arm_broker(fd))
+			_exit(20);
+		newfd = stub(0, 0, 0, 0, 0, 0);
+		disarm_broker();
+		if (newfd != 50)
+			_exit(21);
+		if (read(50, &c, 1) != 1)
+			_exit(22);
+		_exit(c == 'Q' ? 0 : 23);
+	}
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+	addfd.id = ev.id;
+	addfd.flags = BROKER_ADDFD_FLAG_SETFD;
+	addfd.srcfd = pfd[0];
+	addfd.newfd = 50;
+	addfd.newfd_flags = 0;
+	ret = ioctl(fd, BROKER_IOC_ADDFD, &addfd);
+	ASSERT_EQ(50, ret);
+	EXPECT_EQ(BROKER_READY, ring->events[0].state);
+	EXPECT_EQ(1, write(pfd[1], "Q", 1));
+	EXPECT_EQ(0, broker_reply(fd, ev.id, 50));
+	ASSERT_EQ(pid, waitpid(pid, &status, 0));
+	EXPECT_TRUE(WIFEXITED(status));
+	EXPECT_EQ(0, WEXITSTATUS(status));
+	EXPECT_EQ(BROKER_FREE, ring->events[0].state);
+
+	close(pfd[0]);
+	close(pfd[1]);
 	unmap_stub();
 	close(fd);
 }
