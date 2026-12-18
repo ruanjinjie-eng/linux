@@ -14,6 +14,7 @@ KCSAN_SANITIZE_kmemleak.o := n
 KCSAN_SANITIZE_slab_common.o := n
 KCSAN_SANITIZE_slub.o := n
 KCSAN_SANITIZE_page_alloc.o := n
+KCSAN_SANITIZE_page_alloc_init.o := n
 # But enable explicit instrumentation for memory barriers.
 KCSAN_INSTRUMENT_BARRIERS := y
 
@@ -23,6 +24,7 @@ KCSAN_INSTRUMENT_BARRIERS := y
 KCOV_INSTRUMENT_slab_common.o := n
 KCOV_INSTRUMENT_slub.o := n
 KCOV_INSTRUMENT_page_alloc.o := n
+KCOV_INSTRUMENT_page_alloc_init.o := n
 KCOV_INSTRUMENT_debug-pagealloc.o := n
 KCOV_INSTRUMENT_kmemleak.o := n
 KCOV_INSTRUMENT_memcontrol.o := n
@@ -60,7 +62,7 @@ obj-y			:= filemap.o mempool.o oom_kill.o fadvise.o \
 			   $(mmu-y)
 
 # Give 'page_alloc' its own module-parameter namespace
-page-alloc-y := page_alloc.o
+page-alloc-y := page_alloc.o page_alloc_init.o
 page-alloc-$(CONFIG_SHUFFLE_PAGE_ALLOCATOR) += shuffle.o
 
 # Give 'memory_hotplug' its own module-parameter namespace

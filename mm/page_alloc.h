@@ -13,6 +13,51 @@
 #include <linux/seqlock.h>
 #include <linux/types.h>
 
+/* Free Page Internal flags: for internal, non-pcp variants of free_pages(). */
+typedef int __bitwise fpi_t;
+
+/* No special request */
+#define FPI_NONE		((__force fpi_t)0)
+
+/*
+ * Skip free page reporting notification for the (possibly merged) page.
+ * This does not hinder free page reporting from grabbing the page,
+ * reporting it and marking it "reported" -  it only skips notifying
+ * the free page reporting infrastructure about a newly freed page. For
+ * example, used when temporarily pulling a page from a freelist and
+ * putting it back unmodified.
+ */
+#define FPI_SKIP_REPORT_NOTIFY	((__force fpi_t)BIT(0))
+
+/*
+ * Place the (possibly merged) page to the tail of the freelist. Will ignore
+ * page shuffling (relevant code - e.g., memory onlining - is expected to
+ * shuffle the whole zone).
+ *
+ * Note: No code should rely on this flag for correctness - it's purely
+ *       to allow for optimizations when handing back either fresh pages
+ *       (memory onlining) or untouched pages (page isolation, free page
+ *       reporting).
+ */
+#define FPI_TO_TAIL		((__force fpi_t)BIT(1))
+
+/* Free the page without taking locks. Rely on trylock only. */
+#define FPI_NOLOCK		((__force fpi_t)BIT(2))
+
+/* free_pages_prepare() has already been called for page(s) being freed. */
+#define FPI_PREPARED		((__force fpi_t)BIT(3))
+
+#define MIN_PERCPU_PAGELIST_HIGH_FRACTION (8)
+
+/*
+ * In some cases we do not need to pin the task to the CPU because we are
+ * already given a specific cpu's pcp pointer.
+ */
+#define pcp_spin_lock_nopin(ptr)			\
+		spin_lock(&(ptr)->lock)
+#define pcp_spin_unlock_nopin(ptr)			\
+		spin_unlock(&(ptr)->lock)
+
 #define ALLOC_DEFAULT		0
 /* The ALLOC_WMARK bits are used as an index to zone->watermark */
 #define ALLOC_WMARK_MIN		WMARK_MIN
@@ -363,5 +408,16 @@ void drain_all_pages(struct zone *zone);
 
 void page_alloc_init_cpuhp(void);
 void page_alloc_sysctl_init(void);
+
+/* Shared between page_alloc.c and page_alloc_init.c */
+void drain_pages(unsigned int cpu);
+void __free_frozen_pages(struct page *page, unsigned int order, fpi_t fpi_flags);
+unsigned long nr_free_zone_pages(int offset);
+extern struct per_cpu_pages __percpu boot_pageset;
+extern struct per_cpu_zonestat __percpu boot_zonestats;
+extern struct mutex pcp_batch_high_lock;
+extern int watermark_boost_factor;
+void __zone_set_pageset_high_and_batch(struct zone *zone, unsigned long high_min,
+		unsigned long high_max, unsigned long batch);
 
 #endif /* __MM_PAGE_ALLOC_H */
