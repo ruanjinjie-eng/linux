@@ -258,17 +258,9 @@ static inline bool reclaimable_anon_is_low(struct mem_cgroup *memcg,
 	if (lru_gen_enabled())
 		return false;
 
-	if (memcg) {
-		struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
-
-		anon_pages = lruvec_page_state(lruvec, NR_INACTIVE_ANON) +
-			     lruvec_page_state(lruvec, NR_ACTIVE_ANON);
-		swapcache = lruvec_page_state(lruvec, NR_SWAPCACHE);
-	} else {
-		anon_pages = node_page_state(pgdat, NR_INACTIVE_ANON) +
-			     node_page_state(pgdat, NR_ACTIVE_ANON);
-		swapcache = node_page_state(pgdat, NR_SWAPCACHE);
-	}
+	anon_pages = reclaim_lruvec_page_state(memcg, pgdat, NR_INACTIVE_ANON) +
+		     reclaim_lruvec_page_state(memcg, pgdat, NR_ACTIVE_ANON);
+	swapcache = reclaim_lruvec_page_state(memcg, pgdat, NR_SWAPCACHE);
 
 	return swapcache < (anon_pages >> 6);
 }
@@ -284,24 +276,14 @@ bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
 					  int nid,
 					  struct scan_control *sc)
 {
-	if (memcg == NULL) {
-		/*
-		 * For non-memcg reclaim, is there space in any swap device?
-		 * And under GFP_NOIO, is there enough swapcached anon to make
-		 * scanning anon worthwhile?
-		 */
-		if (get_nr_swap_pages() > 0 &&
-		    !reclaimable_anon_is_low(memcg, nid, sc))
-			return true;
-	} else {
-		/*
-		 * Is the memcg below its swap limit, and under GFP_NOIO does
-		 * it have enough swapcached anon to make scanning worthwhile?
-		 */
-		if (mem_cgroup_get_nr_swap_pages(memcg) > 0 &&
-		    !reclaimable_anon_is_low(memcg, nid, sc))
-			return true;
-	}
+	/*
+	 * Is there space in any swap device (or, for memcg reclaim, below the
+	 * memcg's swap limit), and under GFP_NOIO does it have enough
+	 * swapcached anon to make scanning worthwhile?
+	 */
+	if (reclaim_nr_swap_pages(memcg) > 0 &&
+	    !reclaimable_anon_is_low(memcg, nid, sc))
+		return true;
 
 	/*
 	 * The page can not be swapped.
@@ -341,12 +323,8 @@ unsigned long lruvec_lru_size(struct lruvec *lruvec, enum lru_list lru, int zone
 	int zid;
 	struct zone *zone;
 
-	for_each_managed_zone_pgdat(zone, lruvec_pgdat(lruvec), zid, zone_idx) {
-		if (!mem_cgroup_disabled())
-			size += mem_cgroup_get_zone_lru_size(lruvec, lru, zid);
-		else
-			size += zone_page_state(zone, NR_ZONE_LRU_BASE + lru);
-	}
+	for_each_managed_zone_pgdat(zone, lruvec_pgdat(lruvec), zid, zone_idx)
+		size += lruvec_zone_lru_size(lruvec, zone, lru, zid);
 	return size;
 }
 
