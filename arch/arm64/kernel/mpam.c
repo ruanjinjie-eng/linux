@@ -11,6 +11,8 @@
 DEFINE_STATIC_KEY_FALSE(mpam_enabled);
 DEFINE_PER_CPU(u64, arm64_mpam_default);
 DEFINE_PER_CPU(u64, arm64_mpam_current);
+DEFINE_PER_CPU(u64, arm64_mpam_kernel);
+DEFINE_PER_CPU(u64, arm64_mpam_kernel_mask);
 
 u64 arm64_mpam_global_default;
 
@@ -27,7 +29,7 @@ static int mpam_pm_notifier(struct notifier_block *self,
 		 * value has changed under our feet.
 		 */
 		regval = READ_ONCE(per_cpu(arm64_mpam_current, cpu));
-		write_sysreg_s(regval | MPAM1_EL1_MPAMEN, SYS_MPAM1_EL1);
+		write_sysreg_s(mpam_get_el1_regval(cpu, regval), SYS_MPAM1_EL1);
 		if (system_supports_sme()) {
 			write_sysreg_s(regval & (MPAMSM_EL1_PARTID_D | MPAMSM_EL1_PMG_D),
 				       SYS_MPAMSM_EL1);

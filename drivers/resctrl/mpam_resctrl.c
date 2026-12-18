@@ -63,6 +63,23 @@ static DEFINE_MUTEX(domain_list_lock);
 static bool cdp_enabled;
 
 /*
+ * With CDP enabled resctrl halves its CLOSID range and one CLOSID gets the
+ * even and the odd PARTID for the data and code fields.
+ */
+static void mpam_resctrl_closid_to_partids(u32 closid, u32 *partid_d,
+					   u32 *partid_i)
+{
+	if (!cdp_enabled) {
+		*partid_d = closid;
+		*partid_i = closid;
+		return;
+	}
+
+	*partid_d = resctrl_get_config_index(closid, CDP_DATA);
+	*partid_i = resctrl_get_config_index(closid, CDP_CODE);
+}
+
+/*
  * We use cacheinfo to discover the size of the caches and their id. cacheinfo
  * populates this from a device_initcall(). mpam_resctrl_setup() must wait.
  */
@@ -139,11 +156,46 @@ bool resctrl_arch_get_io_alloc_enabled(struct rdt_resource *r)
 	return false;
 }
 
+struct mpam_kmode_cfg {
+	u64 regval;
+	u64 mask;
+};
+
+static void mpam_resctrl_kmode_set_one(void *arg)
+{
+	struct mpam_kmode_cfg *cfg = arg;
+
+	mpam_set_cpu_kernel(cfg->regval, cfg->mask);
+}
+
+/*
+ * The kernel mode is a per-CPU value for the fields of MPAM1_EL1: the
+ * CLOSID maps to the PARTID fields and the RMID to the PMG fields, each
+ * taken from the backing group only when it is assigned to the kernel.
+ * Unlike the RMIDs of the other resctrl architectures, an MPAM monitor
+ * filters on the PARTID and the PMG together, so kernel work counts
+ * towards the monitors of the backing group only when both the CLOSID
+ * and the RMID are assigned.
+ */
 void resctrl_arch_configure_kmode_global(const struct cpumask *cpu_mask,
 					 u32 closid, bool assign_ctrl,
 					 u32 rmid, bool assign_mon,
 					 bool enable)
 {
+	struct mpam_kmode_cfg cfg = { 0 };
+	u32 partid_d, partid_i;
+
+	WARN_ON_ONCE(closid > U16_MAX);
+	WARN_ON_ONCE(rmid > U8_MAX);
+
+	mpam_resctrl_closid_to_partids(closid, &partid_d, &partid_i);
+	cfg.regval = __mpam_regval(partid_d, partid_i, rmid, rmid);
+	if (enable && assign_ctrl)
+		cfg.mask |= MPAM_KERNEL_PARTID;
+	if (enable && assign_mon)
+		cfg.mask |= MPAM_KERNEL_PMG;
+
+	on_each_cpu_mask(cpu_mask, mpam_resctrl_kmode_set_one, &cfg, 1);
 }
 
 void resctrl_arch_pre_mount(void)
@@ -200,9 +252,9 @@ static void mpam_resctrl_monitor_sync_abmc_vals(struct rdt_resource *l3)
 
 int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 {
-	u32 partid_i = RESCTRL_RESERVED_CLOSID, partid_d = RESCTRL_RESERVED_CLOSID;
 	struct mpam_resctrl_res *res = &mpam_resctrl_controls[RDT_RESOURCE_L3];
 	struct rdt_resource *l3 = &res->resctrl_res;
+	u32 partid_d, partid_i;
 	int cpu;
 
 	if (!IS_ENABLED(CONFIG_EXPERT) && enable) {
@@ -245,13 +297,11 @@ int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 	if (!cdp_enabled && mpam_resctrl_controls[RDT_RESOURCE_MBA].class)
 		mpam_resctrl_controls[RDT_RESOURCE_MBA].resctrl_res.alloc_capable = true;
 
-	if (enable) {
-		if (mpam_partid_max < 1)
-			return -EINVAL;
+	if (enable && mpam_partid_max < 1)
+		return -EINVAL;
 
-		partid_d = resctrl_get_config_index(RESCTRL_RESERVED_CLOSID, CDP_DATA);
-		partid_i = resctrl_get_config_index(RESCTRL_RESERVED_CLOSID, CDP_CODE);
-	}
+	mpam_resctrl_closid_to_partids(RESCTRL_RESERVED_CLOSID, &partid_d,
+				       &partid_i);
 
 	mpam_set_task_partid_pmg(current, partid_d, partid_i, 0, 0);
 	WRITE_ONCE(arm64_mpam_global_default, mpam_get_regval(current));
@@ -306,21 +356,13 @@ void resctrl_arch_sched_in(struct task_struct *tsk)
 
 void resctrl_arch_set_cpu_default_closid_rmid(int cpu, u32 closid, u32 rmid)
 {
+	u32 partid_d, partid_i;
+
 	WARN_ON_ONCE(closid > U16_MAX);
 	WARN_ON_ONCE(rmid > U8_MAX);
 
-	if (!cdp_enabled) {
-		mpam_set_cpu_defaults(cpu, closid, closid, rmid, rmid);
-	} else {
-		/*
-		 * When CDP is enabled, resctrl halves the closid range and we
-		 * use odd/even partid for one closid.
-		 */
-		u32 partid_d = resctrl_get_config_index(closid, CDP_DATA);
-		u32 partid_i = resctrl_get_config_index(closid, CDP_CODE);
-
-		mpam_set_cpu_defaults(cpu, partid_d, partid_i, rmid, rmid);
-	}
+	mpam_resctrl_closid_to_partids(closid, &partid_d, &partid_i);
+	mpam_set_cpu_defaults(cpu, partid_d, partid_i, rmid, rmid);
 }
 
 void resctrl_arch_sync_cpu_closid_rmid(void *info)
@@ -339,17 +381,13 @@ void resctrl_arch_sync_cpu_closid_rmid(void *info)
 
 void resctrl_arch_set_closid_rmid(struct task_struct *tsk, u32 closid, u32 rmid)
 {
+	u32 partid_d, partid_i;
+
 	WARN_ON_ONCE(closid > U16_MAX);
 	WARN_ON_ONCE(rmid > U8_MAX);
 
-	if (!cdp_enabled) {
-		mpam_set_task_partid_pmg(tsk, closid, closid, rmid, rmid);
-	} else {
-		u32 partid_d = resctrl_get_config_index(closid, CDP_DATA);
-		u32 partid_i = resctrl_get_config_index(closid, CDP_CODE);
-
-		mpam_set_task_partid_pmg(tsk, partid_d, partid_i, rmid, rmid);
-	}
+	mpam_resctrl_closid_to_partids(closid, &partid_d, &partid_i);
+	mpam_set_task_partid_pmg(tsk, partid_d, partid_i, rmid, rmid);
 }
 
 bool resctrl_arch_match_closid(struct task_struct *tsk, u32 closid)
@@ -1783,6 +1821,14 @@ int mpam_resctrl_online_cpu(unsigned int cpu)
 	struct mpam_resctrl_res *res;
 	enum resctrl_res_level rid;
 
+	/*
+	 * The CPU may come online with the kernel mode override of an
+	 * earlier use of the mode, for example one deactivated while the
+	 * CPU was offline, or left by a previous kernel. Clear it here:
+	 * resctrl_online_cpu() re-enables the mode when it is active.
+	 */
+	mpam_set_cpu_kernel(0, 0);
+
 	guard(mutex)(&domain_list_lock);
 	for_each_mpam_resctrl_control(res, rid) {
 		struct mpam_resctrl_dom *dom;
@@ -1914,6 +1960,8 @@ int mpam_resctrl_setup(void)
 			 resctrl_arch_alloc_capable(), resctrl_arch_mon_capable());
 		return -EOPNOTSUPP;
 	}
+
+	resctrl_set_kmode_support(RESCTRL_GLOBAL_ENABLE_PER_CPU);
 
 	err = resctrl_init();
 	if (err)
