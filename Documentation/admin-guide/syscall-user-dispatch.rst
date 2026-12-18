@@ -82,6 +82,78 @@ Additionally, a tasks syscall user dispatch configuration can be peeked
 and poked via the PTRACE_(GET|SET)_SYSCALL_USER_DISPATCH_CONFIG ptrace
 requests. This is useful for checkpoint/restart software.
 
+Dispatch rings and brokers
+--------------------------
+
+Two more ops avoid raising a SIGSYS for each intercepted syscall.  For
+both, <offset> and <length> delimit the range that is not dispatched,
+as for PR_SYS_DISPATCH_EXCLUSIVE_ON, and the selector argument is
+replaced as described below.
+
+``PR_SYS_DISPATCH_RING``:
+	The selector argument points to a ``struct sud_ring`` page (see
+	``include/uapi/linux/syscall_user_dispatch.h``) that the task and
+	its supervisor map shared.  Each intercepted syscall copies the
+	syscall number, arguments and instruction pointer into the single
+	event slot, bumps ``evt_seq``, wakes the supervisor with a futex
+	and waits on ``rpl_seq``.  The supervisor stores the return value
+	in ``event.result``, bumps ``rpl_seq`` and wakes the task, which
+	returns that value from the syscall.  A signal that arrives while
+	waiting acknowledges the abandoned event and makes the syscall
+	return ``-EINTR``.  One page serves one task with at most one event
+	in flight and must stay mapped and writable.  This mode requires
+	``CONFIG_FUTEX``.
+
+``PR_SYS_DISPATCH_BROKER``:
+	The selector argument is a file descriptor returned by
+	``syscall_broker_create(nr_slots, flags)``.  The descriptor owns a
+	shared page mapped with ``mmap()`` and up to
+	``SYSCALL_BROKER_MAX_SLOTS`` slots; ``evt_seq`` in the page header
+	counts published events.  Every task armed with the descriptor
+	publishes into a free slot, so one broker can serve several tasks
+	and in-flight syscalls.  A slot carries ``struct
+	syscall_broker_event``: syscall number, arguments, instruction and
+	stack pointers, pid, tid, architecture and state.  The kernel fills
+	every field before storing ``SYSCALL_BROKER_READY`` in ``state``.
+	Supervisors find pending slots by scanning ``state``, by polling
+	the descriptor (``EPOLLIN | EPOLLRDNORM``) or by using the wait
+	variant of the reply ioctl.
+
+	The kernel interface is in
+	``include/uapi/linux/syscall_broker.h``.  Reply ioctls take the
+	event ``id``:
+
+	``SYSCALL_BROKER_IOC_REPLY``
+		Complete the event with ``result``.  When ``flags`` contains
+		``SYSCALL_BROKER_REPLY_CONTINUE``, the kernel runs the original
+		syscall and ignores ``result``; register edits made with
+		``SET_REGS`` apply before it runs.
+
+	``SYSCALL_BROKER_IOC_REPLY_WAIT``
+		Apply the reply, then wait until another event is pending or
+		a signal arrives.  Returns 0 when an event is pending and
+		``-EINTR`` on a signal; the reply has been applied in both
+		cases.
+
+	``SYSCALL_BROKER_IOC_GET_REGS`` and ``SYSCALL_BROKER_IOC_SET_REGS``
+		Read or replace the register snapshot of an active event.
+		``struct syscall_broker_regs`` stores the ``pt_regs`` fields
+		in architecture order and carries the syscall number in
+		``nr``.  Setting ``nr`` to -1 skips the syscall with
+		``-ENOSYS``.
+
+	``SYSCALL_BROKER_IOC_ADDFD``
+		Install a supervisor descriptor in the tracee's file table.
+		With ``SYSCALL_BROKER_ADDFD_FLAG_SETFD`` it replaces
+		``newfd``, otherwise the lowest free descriptor is used; with
+		``SYSCALL_BROKER_ADDFD_FLAG_SEND`` a successful install also
+		completes the event with the new descriptor as its result.
+
+	A signal while waiting removes the event and makes the syscall
+	return ``-EINTR``; replying to an abandoned event fails with
+	``-ENOENT``.  The task must keep the descriptor open while armed;
+	otherwise later dispatches fail with ``-EBADF``.
+
 Security Notes
 --------------
 
