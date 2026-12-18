@@ -68,6 +68,7 @@ struct broker_reply {
 };
 
 #define BROKER_IOC_REPLY	_IOW('B', 0x01, struct broker_reply)
+#define BROKER_IOC_REPLY_WAIT	_IOW('B', 0x02, struct broker_reply)
 
 #define LOOP_ADDR		0x10000000UL
 #define LOOP_LEN		4096UL
@@ -443,6 +444,7 @@ TEST(broker_signal_abort)
 	struct start_worker w;
 	pthread_t th;
 	atomic_int go = 0, returned = 0;
+	struct broker_reply rpl;
 	uint64_t old_id;
 	int fd, ret;
 
@@ -470,18 +472,17 @@ TEST(broker_signal_abort)
 
 	EXPECT_EQ(-1, broker_reply(fd, old_id, 0));
 	EXPECT_EQ(ENOENT, errno);
-	{
-		struct broker_reply rpl = { .id = old_id, .flags = 1 };
-
-		EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY, &rpl));
-		EXPECT_EQ(EINVAL, errno);
-		rpl.flags = 0;
-		rpl.reserved = 1;
-		EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY, &rpl));
-		EXPECT_EQ(EINVAL, errno);
-		EXPECT_EQ(-1, ioctl(fd, _IOW('B', 0x7f, int), &rpl));
-		EXPECT_EQ(ENOTTY, errno);
-	}
+	memset(&rpl, 0, sizeof(rpl));
+	rpl.id = old_id;
+	rpl.flags = 1;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY, &rpl));
+	EXPECT_EQ(EINVAL, errno);
+	rpl.flags = 0;
+	rpl.reserved = 1;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY, &rpl));
+	EXPECT_EQ(EINVAL, errno);
+	EXPECT_EQ(-1, ioctl(fd, _IOW('B', 0x7f, int), &rpl));
+	EXPECT_EQ(ENOTTY, errno);
 
 	/* The abandoned slot can be reused by a later dispatch. */
 	atomic_store(&go, 0);
@@ -511,6 +512,141 @@ TEST(broker_closed_fd)
 	ASSERT_EQ(0, prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF,
 			   0, 0, NULL));
 	unmap_stub();
+}
+
+struct delayed_wake {
+	atomic_int	*go;
+	pthread_t	target;
+	unsigned int	delay_ms;
+	int		signo;
+};
+
+static void *delayed_wake_fn(void *arg)
+{
+	struct delayed_wake *d = arg;
+
+	usleep(d->delay_ms * 1000);
+	if (d->signo)
+		pthread_kill(d->target, d->signo);
+	else
+		atomic_store_explicit(d->go, 1, memory_order_release);
+	return NULL;
+}
+
+TEST(broker_reply_wait)
+{
+	struct broker_ring *ring;
+	struct start_worker w1, w2;
+	struct broker_event ev, evs[2];
+	struct broker_reply rpl;
+	struct delayed_wake d;
+	struct sigaction sa = { .sa_handler = sigusr1_handler };
+	struct sigaction old;
+	pthread_t th1, th2, helper;
+	atomic_int go1 = 0, go2 = 0, returned = 0;
+	unsigned int i, ready;
+	int fd;
+
+	ASSERT_EQ(0, sigaction(SIGUSR1, &sa, &old));
+	ASSERT_EQ(0, map_stub());
+	fd = broker_create(4);
+	ASSERT_GE(fd, 0);
+	ring = broker_map(fd);
+	ASSERT_NE(NULL, ring);
+
+	memset(&w1, 0, sizeof(w1));
+	w1.fd = fd;
+	w1.arg = 11;
+	w1.go = &go1;
+	w1.returned = &returned;
+	memset(&w2, 0, sizeof(w2));
+	w2.fd = fd;
+	w2.arg = 22;
+	w2.go = &go2;
+	w2.returned = &returned;
+
+	memset(&rpl, 0, sizeof(rpl));
+	rpl.id = ~0ULL;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY_WAIT, &rpl));
+	EXPECT_EQ(ENOENT, errno);
+
+	/* A reply that leaves another event pending returns without waiting. */
+	ASSERT_EQ(0, pthread_create(&th1, NULL, start_worker_fn, &w1));
+	ASSERT_EQ(0, pthread_create(&th2, NULL, start_worker_fn, &w2));
+	atomic_store_explicit(&go1, 1, memory_order_release);
+	atomic_store_explicit(&go2, 1, memory_order_release);
+	for (;;) {
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+		poll(&pfd, 1, 10);
+		ready = 0;
+		for (i = 0; i < ring->nr_slots; i++)
+			if (__atomic_load_n(&ring->events[i].state,
+					    __ATOMIC_ACQUIRE) ==
+			    BROKER_READY)
+				evs[ready++] = ring->events[i];
+		if (ready >= 2)
+			break;
+	}
+	rpl.id = evs[0].id;
+	rpl.result = 200 + evs[0].args[0];
+	EXPECT_EQ(0, ioctl(fd, BROKER_IOC_REPLY_WAIT, &rpl));
+	rpl.id = evs[1].id;
+	rpl.result = 200 + evs[1].args[0];
+	EXPECT_EQ(0, ioctl(fd, BROKER_IOC_REPLY, &rpl));
+	pthread_join(th1, NULL);
+	pthread_join(th2, NULL);
+	EXPECT_EQ(211, w1.ret);
+	EXPECT_EQ(222, w2.ret);
+
+	/* Waiting with nothing pending returns when the next event arrives. */
+	atomic_store(&go1, 0);
+	atomic_store(&go2, 0);
+	atomic_store(&returned, 0);
+	memset(&rpl, 0, sizeof(rpl));
+	ASSERT_EQ(0, pthread_create(&th1, NULL, start_worker_fn, &w1));
+	ASSERT_EQ(0, pthread_create(&th2, NULL, start_worker_fn, &w2));
+	atomic_store_explicit(&go2, 1, memory_order_release);
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+	d.go = &go1;
+	d.delay_ms = 30;
+	d.signo = 0;
+	ASSERT_EQ(0, pthread_create(&helper, NULL, delayed_wake_fn, &d));
+	rpl.id = ev.id;
+	rpl.result = 200 + ev.args[0];
+	EXPECT_EQ(0, ioctl(fd, BROKER_IOC_REPLY_WAIT, &rpl));
+	pthread_join(helper, NULL);
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+	rpl.id = ev.id;
+	rpl.result = 200 + ev.args[0];
+	EXPECT_EQ(0, ioctl(fd, BROKER_IOC_REPLY, &rpl));
+	pthread_join(th1, NULL);
+	pthread_join(th2, NULL);
+	EXPECT_EQ(211, w1.ret);
+	EXPECT_EQ(222, w2.ret);
+
+	/* A signal ends the wait after the reply has been applied. */
+	atomic_store(&go1, 0);
+	atomic_store(&returned, 0);
+	ASSERT_EQ(0, pthread_create(&th1, NULL, start_worker_fn, &w1));
+	atomic_store_explicit(&go1, 1, memory_order_release);
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+	d.go = NULL;
+	d.target = pthread_self();
+	d.delay_ms = 30;
+	d.signo = SIGUSR1;
+	ASSERT_EQ(0, pthread_create(&helper, NULL, delayed_wake_fn, &d));
+	rpl.id = ev.id;
+	rpl.result = 0x333;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY_WAIT, &rpl));
+	EXPECT_EQ(EINTR, errno);
+	pthread_join(helper, NULL);
+	pthread_join(th1, NULL);
+	EXPECT_EQ(0x333, w1.ret);
+
+	unmap_stub();
+	sigaction(SIGUSR1, &old, NULL);
+	close(fd);
 }
 
 TEST_HARNESS_MAIN
