@@ -388,6 +388,15 @@ the descriptor is closed; removing the last reference completes unreplied
 notifications with ``-ENOSYS``.  The mapping is read-only and cannot be made
 writable with ``mprotect()``.
 
+To avoid a ``poll()`` between replies, a supervisor can use
+``SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT`` instead of
+``SECCOMP_IOCTL_NOTIF_SEND``.  It applies the reply with the same semantics
+and then waits until a ring event is ready or a signal arrives.  It returns
+``0`` when an event is ready and ``EINTR`` when the wait is interrupted; the
+reply is applied in both cases.  Reply errors are returned without waiting,
+``ENXIO`` is returned when the ring is not set up, and ``ENOENT`` is returned
+when the reply is applied but no tracee remains to produce another event.
+
 Sysctls
 =======
 
