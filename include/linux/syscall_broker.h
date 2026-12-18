@@ -9,6 +9,6 @@ struct file;
 struct pt_regs;
 
 bool syscall_broker_is_file(struct file *file);
-long syscall_broker_dispatch(struct pt_regs *regs, int fd);
+long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall);
 
 #endif /* _LINUX_SYSCALL_BROKER_H */

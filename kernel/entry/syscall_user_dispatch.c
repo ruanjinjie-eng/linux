@@ -136,8 +136,12 @@ bool syscall_user_dispatch(struct pt_regs *regs)
 	syscall_rollback(current, regs);
 
 	if (sd->broker) {
-		long ret = syscall_broker_dispatch(regs, sd->broker_fd);
+		bool run_syscall = false;
+		long ret;
 
+		ret = syscall_broker_dispatch(regs, sd->broker_fd, &run_syscall);
+		if (run_syscall)
+			return false;
 		syscall_set_return_value(current, regs, 0, ret);
 		return true;
 	}

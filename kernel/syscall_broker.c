@@ -32,6 +32,7 @@ struct syscall_broker_slot {
 	s64			result;
 	bool			active;
 	bool			replied;
+	bool			run_syscall;
 };
 
 struct syscall_broker {
@@ -117,7 +118,7 @@ static void broker_fill_event(struct syscall_broker_event *ev,
 	ev->state = SYSCALL_BROKER_FREE;
 }
 
-long syscall_broker_dispatch(struct pt_regs *regs, int fd)
+long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 {
 	struct syscall_broker_event ev;
 	struct syscall_broker_slot *slot;
@@ -129,6 +130,7 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd)
 	s64 result;
 	long ret;
 
+	*run_syscall = false;
 	file = fget(fd);
 	if (!file)
 		return -EBADF;
@@ -151,6 +153,7 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd)
 				id = ++b->next_id;
 			slot->active = true;
 			slot->replied = false;
+			slot->run_syscall = false;
 			slot->id = id;
 			WRITE_ONCE(b->task_cpu, raw_smp_processor_id());
 			b->nr_active++;
@@ -222,8 +225,10 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd)
 			break;
 		}
 		result = slot->result;
+		*run_syscall = slot->run_syscall;
 		slot->active = false;
 		slot->replied = false;
+		slot->run_syscall = false;
 		b->nr_active--;
 		spin_unlock_irqrestore(&b->lock, flags);
 		wake_up_interruptible(&b->free_wq);
@@ -261,6 +266,7 @@ static long broker_do_reply(struct syscall_broker *b,
 			continue;
 		slot = candidate;
 		slot->result = rpl->result;
+		slot->run_syscall = rpl->flags & SYSCALL_BROKER_REPLY_CONTINUE;
 		WRITE_ONCE(slot->replied, true);
 		WRITE_ONCE(b->sup_cpu, raw_smp_processor_id());
 		b->nr_pending--;
@@ -287,7 +293,7 @@ static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 		return -ENOTTY;
 	if (copy_from_user(&rpl, (void __user *)arg, sizeof(rpl)))
 		return -EFAULT;
-	if (rpl.flags || rpl.reserved)
+	if ((rpl.flags & ~SYSCALL_BROKER_REPLY_CONTINUE) || rpl.reserved)
 		return -EINVAL;
 
 	ret = broker_do_reply(b, &rpl);

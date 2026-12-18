@@ -47,6 +47,12 @@ struct syscall_broker_reply {
 	__u32	reserved;
 };
 
+/*
+ * Reply flags: let the kernel run the intercepted syscall normally and
+ * ignore @result.
+ */
+#define SYSCALL_BROKER_REPLY_CONTINUE	0x1
+
 #define SYSCALL_BROKER_IOC_REPLY \
 	_IOW('B', 0x01, struct syscall_broker_reply)
 /*
