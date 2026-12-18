@@ -136,7 +136,7 @@ static void f2fs_put_rpages_wbc(struct compress_ctx *cc,
 		if (!cc->rpages[i])
 			continue;
 		if (redirty)
-			redirty_page_for_writepage(wbc, cc->rpages[i]);
+			folio_redirty_for_writepage(wbc, page_folio(cc->rpages[i]));
 		f2fs_put_page(cc->rpages[i], unlock);
 	}
 }
@@ -1142,7 +1142,7 @@ static void set_cluster_writeback(struct compress_ctx *cc)
 			continue;
 
 		folio = page_folio(cc->rpages[i]);
-		set_page_writeback(cc->rpages[i]);
+		folio_start_writeback(folio);
 		/*
 		 * Attach a folio state before the I/O, as the raw write path
 		 * does, so that the write completion, which does not hold the
@@ -1706,7 +1706,7 @@ static int f2fs_write_raw_pages(struct compress_ctx *cc,
 		if (!cc->rpages[i])
 			continue;
 
-		redirty_page_for_writepage(wbc, cc->rpages[i]);
+		folio_redirty_for_writepage(wbc, page_folio(cc->rpages[i]));
 		unlock_page(cc->rpages[i]);
 	}
 
