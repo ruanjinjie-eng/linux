@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -646,6 +647,56 @@ TEST(broker_reply_wait)
 
 	unmap_stub();
 	sigaction(SIGUSR1, &old, NULL);
+	close(fd);
+}
+
+TEST(broker_multi_process)
+{
+	struct broker_ring *ring;
+	struct broker_event ev;
+	pid_t pids[4];
+	uint64_t ids[4] = {};
+	int fd, i, status, handled = 0;
+
+	ASSERT_EQ(0, map_stub());
+	fd = broker_create(4);
+	ASSERT_GE(fd, 0);
+	ring = broker_map(fd);
+	ASSERT_NE(NULL, ring);
+
+	for (i = 0; i < 4; i++) {
+		pid_t pid = fork();
+
+		ASSERT_GE(pid, 0);
+		if (!pid) {
+			long ret = -2;
+
+			if (!arm_broker(fd)) {
+				ret = stub(10 + i, 0, 0, 0, 0, 0);
+				disarm_broker();
+			}
+			_exit(ret == 0x1000 + 10 + i ? 0 : 1);
+		}
+		pids[i] = pid;
+	}
+	while (handled < 4) {
+		ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+		EXPECT_NE(0, ev.id);
+		EXPECT_GE(ev.sp, (uint64_t)1);
+		for (i = 0; i < handled; i++)
+			EXPECT_NE(ids[i], ev.id);
+		EXPECT_EQ(AUDIT_ARCH_EXPECTED, ev.arch);
+		ids[handled++] = ev.id;
+		EXPECT_EQ(0, broker_reply(fd, ev.id, 0x1000 + ev.args[0]));
+	}
+	for (i = 0; i < 4; i++) {
+		ASSERT_EQ(pids[i], waitpid(pids[i], &status, 0));
+		EXPECT_TRUE(WIFEXITED(status));
+		EXPECT_EQ(0, WEXITSTATUS(status));
+	}
+	EXPECT_EQ(4, ring->evt_seq);
+	EXPECT_EQ(BROKER_FREE, ring->events[0].state);
+	unmap_stub();
 	close(fd);
 }
 
