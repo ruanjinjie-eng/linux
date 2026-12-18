@@ -72,6 +72,18 @@ struct broker_reply {
 #define BROKER_IOC_REPLY_WAIT	_IOW('B', 0x02, struct broker_reply)
 #define BROKER_REPLY_CONTINUE	0x1
 
+#define BROKER_MAX_REGS		34
+struct broker_regs {
+	uint64_t	id;
+	uint32_t	nr_regs;
+	uint32_t	arch;
+	int64_t		nr;
+	uint64_t	regs[BROKER_MAX_REGS];
+};
+
+#define BROKER_IOC_GET_REGS	_IOWR('B', 0x03, struct broker_regs)
+#define BROKER_IOC_SET_REGS	_IOW('B', 0x04, struct broker_regs)
+
 #define LOOP_ADDR		0x10000000UL
 #define LOOP_LEN		4096UL
 
@@ -735,6 +747,97 @@ TEST(broker_multi_process)
 	}
 	EXPECT_EQ(4, ring->evt_seq);
 	EXPECT_EQ(BROKER_FREE, ring->events[0].state);
+	unmap_stub();
+	close(fd);
+}
+
+TEST(broker_regs)
+{
+	struct broker_event ev;
+	struct broker_ring *ring;
+	struct broker_regs regs, check, bad;
+	struct stub_worker w;
+	pthread_t th;
+	pid_t pgid;
+	int fd;
+
+	ASSERT_EQ(0, map_stub());
+	fd = broker_create(2);
+	ASSERT_GE(fd, 0);
+	ring = broker_map(fd);
+	ASSERT_NE(NULL, ring);
+
+	memset(&w, 0, sizeof(w));
+	w.fd = fd;
+	w.args[0] = 0x1234;
+	pgid = getpgid(getpid());
+	ASSERT_EQ(0, pthread_create(&th, NULL, stub_worker_fn, &w));
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+
+	memset(&regs, 0, sizeof(regs));
+	regs.id = ev.id;
+	ASSERT_EQ(0, ioctl(fd, BROKER_IOC_GET_REGS, &regs));
+	EXPECT_EQ(ev.id, regs.id);
+	EXPECT_EQ(AUDIT_ARCH_EXPECTED, regs.arch);
+	EXPECT_EQ((uint64_t)__NR_getpid, (uint64_t)regs.nr);
+#if defined(__aarch64__)
+	EXPECT_EQ(BROKER_MAX_REGS, regs.nr_regs);
+	EXPECT_EQ(ev.args[0], regs.regs[0]);
+	EXPECT_EQ(ev.sp, regs.regs[31]);
+	EXPECT_EQ(ev.ip, regs.regs[32]);
+#elif defined(__x86_64__)
+	EXPECT_EQ(21, regs.nr_regs);
+	EXPECT_EQ(ev.args[0], regs.regs[14]);
+	EXPECT_EQ(ev.sp, regs.regs[19]);
+	EXPECT_EQ(ev.ip, regs.regs[16]);
+#endif
+
+	bad = regs;
+	bad.id = ~0ULL;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_GET_REGS, &bad));
+	EXPECT_EQ(ENOENT, errno);
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_SET_REGS, &bad));
+	EXPECT_EQ(ENOENT, errno);
+	bad = regs;
+	bad.nr_regs--;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_SET_REGS, &bad));
+	EXPECT_EQ(EOPNOTSUPP, errno);
+	bad = regs;
+	bad.arch ^= 1;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_SET_REGS, &bad));
+	EXPECT_EQ(EOPNOTSUPP, errno);
+	bad = regs;
+	bad.nr = (int64_t)1 << 40;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_SET_REGS, &bad));
+	EXPECT_EQ(EINVAL, errno);
+
+	/* Run getpgid() with arg0 set to the current pid. */
+	regs.nr = __NR_getpgid;
+#if defined(__aarch64__)
+	regs.regs[0] = (uint64_t)getpid();
+#elif defined(__x86_64__)
+	regs.regs[14] = (uint64_t)getpid();
+#endif
+	ASSERT_EQ(0, ioctl(fd, BROKER_IOC_SET_REGS, &regs));
+	check = regs;
+	check.nr = 0;
+	memset(check.regs, 0, sizeof(check.regs));
+	ASSERT_EQ(0, ioctl(fd, BROKER_IOC_GET_REGS, &check));
+	EXPECT_EQ((uint64_t)__NR_getpgid, (uint64_t)check.nr);
+#if defined(__aarch64__)
+	EXPECT_EQ(regs.regs[0], check.regs[0]);
+#elif defined(__x86_64__)
+	EXPECT_EQ(regs.regs[14], check.regs[14]);
+#endif
+
+	EXPECT_EQ(0, broker_reply_flags(fd, ev.id, 0,
+					BROKER_REPLY_CONTINUE));
+	pthread_join(th, NULL);
+	EXPECT_EQ(pgid, w.ret);
+
+	check.id = ev.id;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_GET_REGS, &check));
+	EXPECT_EQ(ENOENT, errno);
 	unmap_stub();
 	close(fd);
 }
