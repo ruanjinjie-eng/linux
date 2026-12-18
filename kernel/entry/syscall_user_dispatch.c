@@ -4,13 +4,16 @@
  */
 #include <linux/elf.h>
 #include <linux/entry-common.h>
+#include <linux/file.h>
 #include <linux/futex.h>
+#include <linux/limits.h>
 #include <linux/prctl.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
 #include <linux/signal.h>
+#include <linux/syscall_broker.h>
 #include <linux/syscall_user_dispatch.h>
 #include <linux/sysctl.h>
 #include <linux/uaccess.h>
@@ -132,6 +135,13 @@ bool syscall_user_dispatch(struct pt_regs *regs)
 	sd->on_dispatch = true;
 	syscall_rollback(current, regs);
 
+	if (sd->broker) {
+		long ret = syscall_broker_dispatch(regs, sd->broker_fd);
+
+		syscall_set_return_value(current, regs, 0, ret);
+		return true;
+	}
+
 	if (sd->ring) {
 		long ret = sud_ring_dispatch(regs, sd->ring);
 
@@ -153,6 +163,10 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
 					  unsigned long offset, unsigned long len,
 					  char __user *selector)
 {
+	struct sud_ring __user *ring = NULL;
+	int broker_fd = -1;
+	bool broker = false;
+
 	switch (mode) {
 	case PR_SYS_DISPATCH_OFF:
 		if (offset || len || selector)
@@ -160,6 +174,7 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
 		break;
 	case PR_SYS_DISPATCH_EXCLUSIVE_ON:
 	case PR_SYS_DISPATCH_RING:
+	case PR_SYS_DISPATCH_BROKER:
 		/*
 		 * Validate the direct dispatcher region just for basic
 		 * sanity against overflow and a 0-sized dispatcher
@@ -196,33 +211,49 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
 	 * otherwise an untagged tracer will always fail to set a
 	 * tagged tracees selector.
 	 */
-	if (mode != PR_SYS_DISPATCH_OFF && selector &&
-		!access_ok(untagged_addr(selector), sizeof(*selector)))
+	if (mode != PR_SYS_DISPATCH_OFF && mode != PR_SYS_DISPATCH_BROKER &&
+	    selector && !access_ok(untagged_addr(selector), sizeof(*selector)))
 		return -EFAULT;
 
 	if (mode == PR_SYS_DISPATCH_RING) {
-		struct sud_ring __user *ring =
-			(struct sud_ring __user *)selector;
 		u32 seq;
 
 		/* Without FUTEX the dispatch cannot wake or park. */
 		if (!IS_ENABLED(CONFIG_FUTEX))
 			return -EINVAL;
+		ring = (struct sud_ring __user *)selector;
 		if (!access_ok(untagged_addr(ring), sizeof(*ring)))
 			return -EFAULT;
 		/* The ring page must stay mapped and writable. */
 		if (get_user(seq, &ring->evt_seq) ||
 		    put_user(seq, &ring->evt_seq))
 			return -EFAULT;
-		task->syscall_dispatch.ring = ring;
-	} else {
-		task->syscall_dispatch.ring = NULL;
+	} else if (mode == PR_SYS_DISPATCH_BROKER) {
+		struct file *file;
+		long fd = (long)(unsigned long)selector;
+
+		if (fd < 0 || fd > INT_MAX)
+			return -EBADF;
+		file = fget_task(task, fd);
+		if (!file)
+			return -EBADF;
+		if (!syscall_broker_is_file(file)) {
+			fput(file);
+			return -EINVAL;
+		}
+		fput(file);
+		broker_fd = fd;
+		broker = true;
 	}
 
 	task->syscall_dispatch.selector =
-		(mode == PR_SYS_DISPATCH_RING) ? NULL : selector;
+		(mode == PR_SYS_DISPATCH_RING || mode == PR_SYS_DISPATCH_BROKER) ?
+			NULL : selector;
 	task->syscall_dispatch.offset = offset;
 	task->syscall_dispatch.len = len;
+	task->syscall_dispatch.ring = ring;
+	task->syscall_dispatch.broker_fd = broker_fd;
+	task->syscall_dispatch.broker = broker;
 	task->syscall_dispatch.on_dispatch = false;
 
 	if (mode != PR_SYS_DISPATCH_OFF)
@@ -249,13 +280,15 @@ int syscall_user_dispatch_get_config(struct task_struct *task, unsigned long siz
 		return -EINVAL;
 
 	if (test_task_syscall_work(task, SYSCALL_USER_DISPATCH))
-		cfg.mode = PR_SYS_DISPATCH_ON;
+		cfg.mode = sd->broker ? PR_SYS_DISPATCH_BROKER :
+					PR_SYS_DISPATCH_ON;
 	else
 		cfg.mode = PR_SYS_DISPATCH_OFF;
 
 	cfg.offset = sd->offset;
 	cfg.len = sd->len;
-	cfg.selector = (__u64)(uintptr_t)sd->selector;
+	cfg.selector = sd->broker ? (__u64)sd->broker_fd :
+				    (__u64)(uintptr_t)sd->selector;
 
 	if (copy_to_user(data, &cfg, sizeof(cfg)))
 		return -EFAULT;

@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+#ifndef _UAPI_LINUX_SYSCALL_BROKER_H
+#define _UAPI_LINUX_SYSCALL_BROKER_H
+
+#include <linux/ioctl.h>
+#include <linux/types.h>
+
+#define SYSCALL_BROKER_MAX_SLOTS	32
+#define SYSCALL_BROKER_VERSION		1
+
+#define SYSCALL_BROKER_FREE	0
+#define SYSCALL_BROKER_READY	1
+
+/*
+ * One syscall intercepted by a task. The kernel writes all fields before
+ * storing SYSCALL_BROKER_READY in @state; the supervisor replies with @id
+ * through SYSCALL_BROKER_IOC_REPLY.
+ */
+struct syscall_broker_event {
+	__u64	id;
+	__u64	nr;
+	__u64	args[6];
+	__u64	ip;
+	__u64	sp;
+	__u32	pid;
+	__u32	tid;
+	__u32	arch;
+	__u32	state;
+};
+
+/*
+ * Shared page mapped from the broker file descriptor. A slot is reused only
+ * after the dispatched task has consumed its reply.
+ */
+struct syscall_broker_ring {
+	__u32	version;
+	__u32	nr_slots;
+	__u64	evt_seq;
+	__u32	reserved[2];
+	struct syscall_broker_event events[];
+};
+
+struct syscall_broker_reply {
+	__u64	id;
+	__s64	result;
+	__u32	flags;
+	__u32	reserved;
+};
+
+#define SYSCALL_BROKER_IOC_REPLY \
+	_IOW('B', 0x01, struct syscall_broker_reply)
+
+#endif /* _UAPI_LINUX_SYSCALL_BROKER_H */

@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/anon_inodes.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/highmem.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/overflow.h>
+#include <linux/poll.h>
+#include <linux/ptrace.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/syscall_broker.h>
+#include <linux/syscalls.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include <uapi/linux/syscall_broker.h>
+
+#include <asm/syscall.h>
+
+struct syscall_broker_slot {
+	wait_queue_head_t	wait;
+	u64			id;
+	s64			result;
+	bool			active;
+	bool			replied;
+};
+
+struct syscall_broker {
+	struct page		*page;
+	spinlock_t		lock;
+	wait_queue_head_t	sup_wq;
+	wait_queue_head_t	free_wq;
+	unsigned int		nr_slots;
+	unsigned int		nr_active;
+	unsigned int		nr_pending;
+	u64			next_id;
+	u64			evt_seq;
+	struct syscall_broker_slot slots[];
+};
+
+static size_t broker_event_offset(unsigned int idx)
+{
+	return offsetof(struct syscall_broker_ring, events) +
+		idx * sizeof(struct syscall_broker_event);
+}
+
+static void broker_write_event(struct syscall_broker *b, unsigned int idx,
+			       const struct syscall_broker_event *ev)
+{
+	memcpy_to_page(b->page, broker_event_offset(idx), (const char *)ev,
+		       sizeof(*ev));
+}
+
+static void broker_set_state(struct syscall_broker *b, unsigned int idx, u32 state)
+{
+	memcpy_to_page(b->page,
+		       broker_event_offset(idx) +
+			       offsetof(struct syscall_broker_event, state),
+		       (const char *)&state, sizeof(state));
+}
+
+static bool broker_has_free(struct syscall_broker *b)
+{
+	return READ_ONCE(b->nr_active) < b->nr_slots;
+}
+
+static void broker_fill_event(struct syscall_broker_event *ev,
+			      struct pt_regs *regs, u64 id)
+{
+	unsigned long args[6];
+	int i;
+
+	memset(ev, 0, sizeof(*ev));
+	ev->id = id;
+	ev->nr = syscall_get_nr(current, regs);
+	syscall_get_arguments(current, regs, args);
+	for (i = 0; i < ARRAY_SIZE(args); i++)
+		ev->args[i] = args[i];
+	ev->ip = instruction_pointer(regs);
+	ev->sp = user_stack_pointer(regs);
+	ev->pid = task_tgid_vnr(current);
+	ev->tid = task_pid_vnr(current);
+	ev->arch = syscall_get_arch(current);
+	ev->state = SYSCALL_BROKER_FREE;
+}
+
+long syscall_broker_dispatch(struct pt_regs *regs, int fd)
+{
+	struct syscall_broker_event ev;
+	struct syscall_broker_slot *slot;
+	struct syscall_broker *b;
+	struct file *file;
+	unsigned long flags;
+	unsigned int idx;
+	u64 id;
+	s64 result;
+	long ret;
+
+	file = fget(fd);
+	if (!file)
+		return -EBADF;
+	if (!syscall_broker_is_file(file)) {
+		fput(file);
+		return -EINVAL;
+	}
+	b = file->private_data;
+
+	for (;;) {
+		spin_lock_irqsave(&b->lock, flags);
+		for (idx = 0; idx < b->nr_slots; idx++) {
+			if (!b->slots[idx].active)
+				break;
+		}
+		if (idx < b->nr_slots) {
+			slot = &b->slots[idx];
+			id = ++b->next_id;
+			if (!id)
+				id = ++b->next_id;
+			slot->active = true;
+			slot->replied = false;
+			slot->id = id;
+			b->nr_active++;
+			b->nr_pending++;
+			b->evt_seq++;
+			broker_fill_event(&ev, regs, id);
+			broker_write_event(b, idx, &ev);
+			memcpy_to_page(b->page,
+				       offsetof(struct syscall_broker_ring, evt_seq),
+				       (const char *)&b->evt_seq,
+				       sizeof(b->evt_seq));
+			/* Publish only after every event field is visible. */
+			smp_wmb();
+			broker_set_state(b, idx, SYSCALL_BROKER_READY);
+			spin_unlock_irqrestore(&b->lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&b->lock, flags);
+
+		if (signal_pending(current)) {
+			fput(file);
+			return -EINTR;
+		}
+		ret = wait_event_interruptible(b->free_wq,
+					       broker_has_free(b) ||
+						       signal_pending(current));
+		if (ret) {
+			fput(file);
+			return -EINTR;
+		}
+	}
+
+	/* Make READY visible before waking the supervisor. */
+	smp_wmb();
+	wake_up_interruptible(&b->sup_wq);
+
+	for (;;) {
+		wait_event_interruptible(slot->wait,
+					 READ_ONCE(slot->replied) ||
+						 signal_pending(current));
+		spin_lock_irqsave(&b->lock, flags);
+		if (!slot->replied) {
+			if (!signal_pending(current)) {
+				spin_unlock_irqrestore(&b->lock, flags);
+				continue;
+			}
+			/*
+			 * Drop the event so the slot can be reused. A reply that
+			 * checked the slot before us already set replied under the
+			 * lock and is handled by the branch above.
+			 */
+			slot->active = false;
+			b->nr_active--;
+			b->nr_pending--;
+			broker_set_state(b, idx, SYSCALL_BROKER_FREE);
+			spin_unlock_irqrestore(&b->lock, flags);
+			wake_up_interruptible(&b->free_wq);
+			ret = -EINTR;
+			break;
+		}
+		result = slot->result;
+		slot->active = false;
+		slot->replied = false;
+		b->nr_active--;
+		spin_unlock_irqrestore(&b->lock, flags);
+		wake_up_interruptible(&b->free_wq);
+		ret = result;
+		break;
+	}
+
+	fput(file);
+	return ret;
+}
+
+static __poll_t syscall_broker_poll(struct file *file, poll_table *wait)
+{
+	struct syscall_broker *b = file->private_data;
+
+	poll_wait(file, &b->sup_wq, wait);
+	if (READ_ONCE(b->nr_pending))
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
+}
+
+static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct syscall_broker_reply rpl;
+	struct syscall_broker_slot *slot = NULL;
+	struct syscall_broker *b = file->private_data;
+	unsigned long flags;
+	unsigned int idx;
+
+	if (cmd != SYSCALL_BROKER_IOC_REPLY)
+		return -ENOTTY;
+	if (copy_from_user(&rpl, (void __user *)arg, sizeof(rpl)))
+		return -EFAULT;
+	if (rpl.flags || rpl.reserved)
+		return -EINVAL;
+
+	spin_lock_irqsave(&b->lock, flags);
+	for (idx = 0; idx < b->nr_slots; idx++) {
+		struct syscall_broker_slot *candidate = &b->slots[idx];
+
+		if (!candidate->active || candidate->replied ||
+		    candidate->id != rpl.id)
+			continue;
+		slot = candidate;
+		slot->result = rpl.result;
+		WRITE_ONCE(slot->replied, true);
+		b->nr_pending--;
+		broker_set_state(b, idx, SYSCALL_BROKER_FREE);
+		break;
+	}
+	spin_unlock_irqrestore(&b->lock, flags);
+
+	if (!slot)
+		return -ENOENT;
+	wake_up_interruptible(&slot->wait);
+	return 0;
+}
+
+static vm_fault_t syscall_broker_vmfault(struct vm_fault *vmf)
+{
+	struct syscall_broker *b = vmf->vma->vm_private_data;
+
+	get_page(b->page);
+	vmf->page = b->page;
+	return 0;
+}
+
+static const struct vm_operations_struct syscall_broker_vm_ops = {
+	.fault = syscall_broker_vmfault,
+};
+
+static int syscall_broker_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	if (vma->vm_pgoff || vma->vm_end - vma->vm_start != PAGE_SIZE)
+		return -EINVAL;
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+
+	vma->vm_ops = &syscall_broker_vm_ops;
+	vma->vm_private_data = file->private_data;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return 0;
+}
+
+static int syscall_broker_release(struct inode *inode, struct file *file)
+{
+	struct syscall_broker *b = file->private_data;
+
+	put_page(b->page);
+	kfree(b);
+	return 0;
+}
+
+static const struct file_operations syscall_broker_fops = {
+	.owner		= THIS_MODULE,
+	.mmap		= syscall_broker_mmap,
+	.poll		= syscall_broker_poll,
+	.unlocked_ioctl	= syscall_broker_ioctl,
+	.compat_ioctl	= syscall_broker_ioctl,
+	.release	= syscall_broker_release,
+	.llseek		= noop_llseek,
+};
+
+bool syscall_broker_is_file(struct file *file)
+{
+	return file->f_op == &syscall_broker_fops;
+}
+
+SYSCALL_DEFINE2(syscall_broker_create, unsigned int, nr_slots, unsigned int, flags)
+{
+	struct syscall_broker_ring hdr = {
+		.version = SYSCALL_BROKER_VERSION,
+	};
+	struct syscall_broker *b;
+	int fd, i;
+
+	if (flags || !nr_slots || nr_slots > SYSCALL_BROKER_MAX_SLOTS ||
+	    offsetof(struct syscall_broker_ring, events) +
+		    nr_slots * sizeof(struct syscall_broker_event) > PAGE_SIZE)
+		return -EINVAL;
+
+	b = kzalloc(struct_size(b, slots, nr_slots), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!b->page) {
+		kfree(b);
+		return -ENOMEM;
+	}
+
+	spin_lock_init(&b->lock);
+	init_waitqueue_head(&b->sup_wq);
+	init_waitqueue_head(&b->free_wq);
+	b->nr_slots = nr_slots;
+	hdr.nr_slots = nr_slots;
+	for (i = 0; i < nr_slots; i++)
+		init_waitqueue_head(&b->slots[i].wait);
+	memcpy_to_page(b->page, 0, (const char *)&hdr, sizeof(hdr));
+
+	fd = anon_inode_getfd("syscall-broker", &syscall_broker_fops, b,
+			      O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		put_page(b->page);
+		kfree(b);
+	}
+	return fd;
+}

@@ -281,6 +281,13 @@ struct prctl_mm_map {
  * PR_SYS_DISPATCH_ON.
  */
 # define PR_SYS_DISPATCH_RING		4
+/*
+ * Dispatch intercepted syscalls through a syscall broker created by
+ * syscall_broker_create(). arg5 is the broker file descriptor, which the
+ * task must keep open while armed; offset and len delimit the range that
+ * is not dispatched, as for PR_SYS_DISPATCH_ON.
+ */
+# define PR_SYS_DISPATCH_BROKER		5
 /* The control values for the user space selector when dispatch is enabled */
 # define SYSCALL_DISPATCH_FILTER_ALLOW	0
 # define SYSCALL_DISPATCH_FILTER_BLOCK	1

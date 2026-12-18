@@ -13,6 +13,8 @@ struct syscall_user_dispatch {
 	unsigned long	offset;
 	unsigned long	len;
 	struct sud_ring __user *ring;	/* PR_SYS_DISPATCH_RING control page */
+	int		broker_fd;	/* PR_SYS_DISPATCH_BROKER file descriptor */
+	bool		broker;
 	bool		on_dispatch;
 };
 
