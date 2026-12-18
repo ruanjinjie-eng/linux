@@ -49,5 +49,13 @@ struct syscall_broker_reply {
 
 #define SYSCALL_BROKER_IOC_REPLY \
 	_IOW('B', 0x01, struct syscall_broker_reply)
+/*
+ * Same as SYSCALL_BROKER_IOC_REPLY, then wait until another event is pending
+ * or a signal arrives. Returns 0 when an event is pending, -EINTR when the
+ * wait is interrupted; the reply itself has already been applied in both
+ * cases. Reply errors are returned without waiting.
+ */
+#define SYSCALL_BROKER_IOC_REPLY_WAIT \
+	_IOW('B', 0x02, struct syscall_broker_reply)
 
 #endif /* _UAPI_LINUX_SYSCALL_BROKER_H */

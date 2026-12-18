@@ -205,31 +205,22 @@ static __poll_t syscall_broker_poll(struct file *file, poll_table *wait)
 	return 0;
 }
 
-static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
-				 unsigned long arg)
+static long broker_do_reply(struct syscall_broker *b,
+			    const struct syscall_broker_reply *rpl)
 {
-	struct syscall_broker_reply rpl;
 	struct syscall_broker_slot *slot = NULL;
-	struct syscall_broker *b = file->private_data;
 	unsigned long flags;
 	unsigned int idx;
-
-	if (cmd != SYSCALL_BROKER_IOC_REPLY)
-		return -ENOTTY;
-	if (copy_from_user(&rpl, (void __user *)arg, sizeof(rpl)))
-		return -EFAULT;
-	if (rpl.flags || rpl.reserved)
-		return -EINVAL;
 
 	spin_lock_irqsave(&b->lock, flags);
 	for (idx = 0; idx < b->nr_slots; idx++) {
 		struct syscall_broker_slot *candidate = &b->slots[idx];
 
 		if (!candidate->active || candidate->replied ||
-		    candidate->id != rpl.id)
+		    candidate->id != rpl->id)
 			continue;
 		slot = candidate;
-		slot->result = rpl.result;
+		slot->result = rpl->result;
 		WRITE_ONCE(slot->replied, true);
 		b->nr_pending--;
 		broker_set_state(b, idx, SYSCALL_BROKER_FREE);
@@ -241,6 +232,35 @@ static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 		return -ENOENT;
 	wake_up_interruptible(&slot->wait);
 	return 0;
+}
+
+static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct syscall_broker_reply rpl;
+	struct syscall_broker *b = file->private_data;
+	long ret;
+
+	if (cmd != SYSCALL_BROKER_IOC_REPLY &&
+	    cmd != SYSCALL_BROKER_IOC_REPLY_WAIT)
+		return -ENOTTY;
+	if (copy_from_user(&rpl, (void __user *)arg, sizeof(rpl)))
+		return -EFAULT;
+	if (rpl.flags || rpl.reserved)
+		return -EINVAL;
+
+	ret = broker_do_reply(b, &rpl);
+	if (ret || cmd == SYSCALL_BROKER_IOC_REPLY)
+		return ret;
+
+	if (READ_ONCE(b->nr_pending))
+		return 0;
+	if (signal_pending(current))
+		return -EINTR;
+	wait_event_interruptible(b->sup_wq,
+				 READ_ONCE(b->nr_pending) ||
+					 signal_pending(current));
+	return READ_ONCE(b->nr_pending) ? 0 : -EINTR;
 }
 
 static vm_fault_t syscall_broker_vmfault(struct vm_fault *vmf)
