@@ -6,5 +6,5 @@ LINUX_HDR_PATH = $(INSTALL_HDR_PATH)/include/
 CFLAGS += -Wall -I$(LINUX_HDR_PATH) -pthread
 LDLIBS += -lpthread
 
-TEST_GEN_PROGS := sud_test sud_benchmark sud_ring_test
+TEST_GEN_PROGS := sud_test sud_benchmark sud_ring_test sud_broker_test
 include ../lib.mk
