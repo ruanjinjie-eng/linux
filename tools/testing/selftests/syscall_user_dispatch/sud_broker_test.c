@@ -70,6 +70,7 @@ struct broker_reply {
 
 #define BROKER_IOC_REPLY	_IOW('B', 0x01, struct broker_reply)
 #define BROKER_IOC_REPLY_WAIT	_IOW('B', 0x02, struct broker_reply)
+#define BROKER_REPLY_CONTINUE	0x1
 
 #define LOOP_ADDR		0x10000000UL
 #define LOOP_LEN		4096UL
@@ -142,14 +143,21 @@ static struct broker_ring *broker_map(int fd)
 	return p;
 }
 
-static int broker_reply(int fd, uint64_t id, int64_t result)
+static int broker_reply_flags(int fd, uint64_t id, int64_t result,
+			      uint32_t flags)
 {
 	struct broker_reply rpl = {
 		.id = id,
 		.result = result,
+		.flags = flags,
 	};
 
 	return ioctl(fd, BROKER_IOC_REPLY, &rpl);
+}
+
+static int broker_reply(int fd, uint64_t id, int64_t result)
+{
+	return broker_reply_flags(fd, id, result, 0);
 }
 
 static int broker_next_event(int fd, struct broker_ring *ring,
@@ -475,7 +483,10 @@ TEST(broker_signal_abort)
 	EXPECT_EQ(ENOENT, errno);
 	memset(&rpl, 0, sizeof(rpl));
 	rpl.id = old_id;
-	rpl.flags = 1;
+	rpl.flags = BROKER_REPLY_CONTINUE;
+	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY, &rpl));
+	EXPECT_EQ(ENOENT, errno);
+	rpl.flags = 0x2;
 	EXPECT_EQ(-1, ioctl(fd, BROKER_IOC_REPLY, &rpl));
 	EXPECT_EQ(EINVAL, errno);
 	rpl.flags = 0;
@@ -647,6 +658,34 @@ TEST(broker_reply_wait)
 
 	unmap_stub();
 	sigaction(SIGUSR1, &old, NULL);
+	close(fd);
+}
+
+TEST(broker_continue)
+{
+	struct broker_event ev;
+	struct broker_ring *ring;
+	struct stub_worker w = {
+		.args = { 0 },
+	};
+	pthread_t th;
+	int fd;
+
+	ASSERT_EQ(0, map_stub());
+	fd = broker_create(2);
+	ASSERT_GE(fd, 0);
+	ring = broker_map(fd);
+	ASSERT_NE(NULL, ring);
+	w.fd = fd;
+	ASSERT_EQ(0, pthread_create(&th, NULL, stub_worker_fn, &w));
+	ASSERT_EQ(0, broker_next_event(fd, ring, &ev, 2000));
+	EXPECT_EQ((uint64_t)__NR_getpid, ev.nr);
+	EXPECT_EQ(0, broker_reply_flags(fd, ev.id, 0xbad,
+					BROKER_REPLY_CONTINUE));
+	pthread_join(th, NULL);
+	EXPECT_EQ(getpid(), w.ret);
+	EXPECT_EQ(1, ring->evt_seq);
+	unmap_stub();
 	close(fd);
 }
 
