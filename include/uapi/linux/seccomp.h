@@ -156,4 +156,41 @@ struct seccomp_notif_addfd {
 
 #define SECCOMP_IOCTL_NOTIF_SET_FLAGS	SECCOMP_IOW(4, __u64)
 
+#define SECCOMP_NOTIF_RING_MAX_SLOTS	32
+#define SECCOMP_NOTIF_RING_VERSION	1
+
+#define SECCOMP_NOTIF_RING_FREE		0
+#define SECCOMP_NOTIF_RING_READY	1
+
+/*
+ * One notification published into the shared ring. The kernel fills all
+ * fields before setting @state to SECCOMP_NOTIF_RING_READY; the supervisor
+ * replies through the notification ioctls, which release the slot.
+ */
+struct seccomp_notif_ring_event {
+	__u64 id;
+	__u32 pid;
+	__u32 state;
+	struct seccomp_data data;
+};
+
+/*
+ * Shared page mapped from the notification file descriptor. Events that do
+ * not fit into the ring stay pending for SECCOMP_IOCTL_NOTIF_RECV.
+ */
+struct seccomp_notif_ring {
+	__u32 version;
+	__u32 nr_slots;
+	__u32 reserved[2];
+	struct seccomp_notif_ring_event events[];
+};
+
+struct seccomp_notif_ring_setup {
+	__u32 nr_slots;
+	__u32 flags;
+};
+
+#define SECCOMP_IOCTL_NOTIF_RING_SETUP \
+	SECCOMP_IOW(5, struct seccomp_notif_ring_setup)
+
 #endif /* _UAPI_LINUX_SECCOMP_H */

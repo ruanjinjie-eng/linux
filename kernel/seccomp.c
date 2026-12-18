@@ -42,7 +42,9 @@
 #include <linux/capability.h>
 #include <linux/uaccess.h>
 #include <linux/anon_inodes.h>
+#include <linux/bitmap.h>
 #include <linux/lockdep.h>
+#include <linux/mm.h>
 
 /*
  * When SECCOMP_IOCTL_NOTIF_ID_VALID was first introduced, it had the
@@ -97,6 +99,9 @@ struct seccomp_knotif {
 
 	/* outstanding addfd requests */
 	struct list_head addfd;
+
+	/* ring slot this notification was published into, or -1 */
+	int ring_idx;
 };
 
 /**
@@ -144,6 +149,12 @@ struct seccomp_kaddfd {
  * @flags: A set of SECCOMP_USER_NOTIF_FD_* flags.
  * @next_id: The id of the next request.
  * @notifications: A list of struct seccomp_knotif elements.
+ * @ring_page: Shared ring page, or NULL when the ring is not set up.
+ * @ring_nr_slots: Number of events in @ring_page.
+ * @ring_slots: Bitmap of ring slots owned by active notifications.
+ * @ring_wqh: Wait queue for pollers watching the shared ring. Kept
+ *            separate from @filter->wqh so ring events do not wake
+ *            SECCOMP_IOCTL_NOTIF_RECV waiters.
  */
 
 struct notification {
@@ -151,6 +162,10 @@ struct notification {
 	u32 flags;
 	u64 next_id;
 	struct list_head notifications;
+	struct page *ring_page;
+	u32 ring_nr_slots;
+	DECLARE_BITMAP(ring_slots, SECCOMP_NOTIF_RING_MAX_SLOTS);
+	wait_queue_head_t ring_wqh;
 };
 
 #ifdef SECCOMP_ARCH_NATIVE
@@ -1125,7 +1140,54 @@ static u64 seccomp_next_notify_id(struct seccomp_filter *filter)
 	return filter->notif->next_id++;
 }
 
-static void seccomp_handle_addfd(struct seccomp_kaddfd *addfd, struct seccomp_knotif *n)
+/* Must be called with filter->notify_lock held. */
+static void seccomp_ring_clear(struct seccomp_filter *filter,
+			       struct seccomp_knotif *knotif)
+{
+	struct seccomp_notif_ring *ring;
+
+	if (!filter->notif || knotif->ring_idx < 0)
+		return;
+
+	ring = page_address(filter->notif->ring_page);
+	WRITE_ONCE(ring->events[knotif->ring_idx].state,
+		   SECCOMP_NOTIF_RING_FREE);
+	clear_bit(knotif->ring_idx, filter->notif->ring_slots);
+	knotif->ring_idx = -1;
+}
+
+/* Must be called with filter->notify_lock held. */
+static void seccomp_ring_publish(struct seccomp_filter *filter,
+				 struct seccomp_knotif *knotif,
+				 const struct seccomp_data *sd)
+{
+	struct notification *notif = filter->notif;
+	struct seccomp_notif_ring_event *event;
+	struct seccomp_notif_ring *ring;
+	unsigned int idx;
+
+	if (!notif->ring_page)
+		return;
+
+	idx = find_first_zero_bit(notif->ring_slots, notif->ring_nr_slots);
+	if (idx >= notif->ring_nr_slots)
+		return;
+
+	ring = page_address(notif->ring_page);
+	event = &ring->events[idx];
+	event->id = knotif->id;
+	event->pid = task_pid_vnr(knotif->task);
+	event->data = *sd;
+	smp_wmb();
+	WRITE_ONCE(event->state, SECCOMP_NOTIF_RING_READY);
+	set_bit(idx, notif->ring_slots);
+	knotif->ring_idx = idx;
+	knotif->state = SECCOMP_NOTIFY_SENT;
+}
+
+static void seccomp_handle_addfd(struct seccomp_filter *filter,
+				 struct seccomp_kaddfd *addfd,
+				 struct seccomp_knotif *n)
 {
 	int fd;
 
@@ -1149,6 +1211,7 @@ static void seccomp_handle_addfd(struct seccomp_kaddfd *addfd, struct seccomp_kn
 			n->flags = 0;
 			n->error = 0;
 			n->val = fd;
+			seccomp_ring_clear(filter, n);
 		}
 	}
 
@@ -1172,7 +1235,7 @@ static int seccomp_do_user_notification(int this_syscall,
 	int err;
 	u32 flags = 0;
 	long ret = 0;
-	struct seccomp_knotif n = {};
+	struct seccomp_knotif n = { .ring_idx = -1 };
 	struct seccomp_kaddfd *addfd, *tmp;
 
 	mutex_lock(&match->notify_lock);
@@ -1187,12 +1250,19 @@ static int seccomp_do_user_notification(int this_syscall,
 	init_completion(&n.ready);
 	list_add_tail(&n.list, &match->notif->notifications);
 	INIT_LIST_HEAD(&n.addfd);
+	seccomp_ring_publish(match, &n, sd);
+	/* Ring events are taken from the ring, not via RECV. */
+	if (n.ring_idx < 0)
+		atomic_inc(&match->notif->requests);
+	{
+		wait_queue_head_t *wqh = n.ring_idx < 0 ? &match->wqh :
+						      &match->notif->ring_wqh;
 
-	atomic_inc(&match->notif->requests);
-	if (match->notif->flags & SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
-		wake_up_poll_on_current_cpu(&match->wqh, EPOLLIN | EPOLLRDNORM);
-	else
-		wake_up_poll(&match->wqh, EPOLLIN | EPOLLRDNORM);
+		if (match->notif->flags & SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+			wake_up_poll_on_current_cpu(wqh, EPOLLIN | EPOLLRDNORM);
+		else
+			wake_up_poll(wqh, EPOLLIN | EPOLLRDNORM);
+	}
 
 	/*
 	 * This is where we wait for a reply from userspace.
@@ -1224,7 +1294,7 @@ static int seccomp_do_user_notification(int this_syscall,
 						 struct seccomp_kaddfd, list);
 		/* Check if we were woken up by a addfd message */
 		if (addfd)
-			seccomp_handle_addfd(addfd, &n);
+			seccomp_handle_addfd(match, addfd, &n);
 
 	}  while (n.state != SECCOMP_NOTIFY_REPLIED);
 
@@ -1233,6 +1303,8 @@ static int seccomp_do_user_notification(int this_syscall,
 	flags = n.flags;
 
 interrupted:
+	seccomp_ring_clear(match, &n);
+
 	/* If there were any pending addfd calls, clear them out */
 	list_for_each_entry_safe(addfd, tmp, &n.addfd, list) {
 		/* The process went away before we got a chance to handle it */
@@ -1456,6 +1528,8 @@ out:
 #ifdef CONFIG_SECCOMP_FILTER
 static void seccomp_notify_free(struct seccomp_filter *filter)
 {
+	if (filter->notif->ring_page)
+		__free_page(filter->notif->ring_page);
 	kfree(filter->notif);
 	filter->notif = NULL;
 }
@@ -1474,6 +1548,7 @@ static void seccomp_notify_detach(struct seccomp_filter *filter)
 	 * died, let's wake everyone up who was waiting on us.
 	 */
 	list_for_each_entry(knotif, &filter->notif->notifications, list) {
+		seccomp_ring_clear(filter, knotif);
 		if (knotif->state == SECCOMP_NOTIFY_REPLIED)
 			continue;
 
@@ -1662,6 +1737,7 @@ static long seccomp_notify_send(struct seccomp_filter *filter,
 	}
 
 	ret = 0;
+	seccomp_ring_clear(filter, knotif);
 	knotif->state = SECCOMP_NOTIFY_REPLIED;
 	knotif->error = resp.error;
 	knotif->val = resp.val;
@@ -1833,6 +1909,52 @@ out:
 	return ret;
 }
 
+static long seccomp_notify_ring_setup(struct seccomp_filter *filter,
+				      struct seccomp_notif_ring_setup __user *usetup)
+{
+	struct seccomp_notif_ring_setup setup;
+	struct seccomp_notif_ring *ring;
+	struct page *page;
+	long ret;
+
+	if (copy_from_user(&setup, usetup, sizeof(setup)))
+		return -EFAULT;
+
+	if (setup.flags ||
+	    !setup.nr_slots || setup.nr_slots > SECCOMP_NOTIF_RING_MAX_SLOTS)
+		return -EINVAL;
+
+	if (sizeof(*ring) + setup.nr_slots * sizeof(ring->events[0]) > PAGE_SIZE)
+		return -EINVAL;
+
+	ret = mutex_lock_interruptible(&filter->notify_lock);
+	if (ret < 0)
+		return ret;
+
+	if (filter->notif->ring_page) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	if (!page) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+
+	ring = page_address(page);
+	ring->version = SECCOMP_NOTIF_RING_VERSION;
+	ring->nr_slots = setup.nr_slots;
+	filter->notif->ring_nr_slots = setup.nr_slots;
+	bitmap_zero(filter->notif->ring_slots, SECCOMP_NOTIF_RING_MAX_SLOTS);
+	smp_wmb();
+	WRITE_ONCE(filter->notif->ring_page, page);
+	ret = 0;
+out_unlock:
+	mutex_unlock(&filter->notify_lock);
+	return ret;
+}
+
 static long seccomp_notify_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -1850,6 +1972,8 @@ static long seccomp_notify_ioctl(struct file *file, unsigned int cmd,
 		return seccomp_notify_id_valid(filter, buf);
 	case SECCOMP_IOCTL_NOTIF_SET_FLAGS:
 		return seccomp_notify_set_flags(filter, arg);
+	case SECCOMP_IOCTL_NOTIF_RING_SETUP:
+		return seccomp_notify_ring_setup(filter, buf);
 	}
 
 	/* Extensible Argument ioctls */
@@ -1870,6 +1994,7 @@ static __poll_t seccomp_notify_poll(struct file *file,
 	struct seccomp_knotif *cur;
 
 	poll_wait(file, &filter->wqh, poll_tab);
+	poll_wait(file, &filter->notif->ring_wqh, poll_tab);
 
 	if (mutex_lock_interruptible(&filter->notify_lock) < 0)
 		return EPOLLERR;
@@ -1883,6 +2008,11 @@ static __poll_t seccomp_notify_poll(struct file *file,
 			break;
 	}
 
+	if (filter->notif->ring_page &&
+	    !bitmap_empty(filter->notif->ring_slots,
+			  filter->notif->ring_nr_slots))
+		ret |= EPOLLIN | EPOLLRDNORM;
+
 	mutex_unlock(&filter->notify_lock);
 
 	if (refcount_read(&filter->users) == 0)
@@ -1891,11 +2021,62 @@ static __poll_t seccomp_notify_poll(struct file *file,
 	return ret;
 }
 
+static vm_fault_t seccomp_notify_fault(struct vm_fault *vmf)
+{
+	struct seccomp_filter *filter = vmf->vma->vm_private_data;
+	struct notification *notif = filter->notif;
+	struct page *page;
+
+	if (!notif)
+		return VM_FAULT_SIGBUS;
+
+	page = READ_ONCE(notif->ring_page);
+	if (!page)
+		return VM_FAULT_SIGBUS;
+
+	get_page(page);
+	vmf->page = page;
+	return 0;
+}
+
+static int seccomp_notify_mprotect(struct vm_area_struct *vma,
+				   unsigned long start, unsigned long end,
+				   unsigned long newflags)
+{
+	if (newflags & VM_WRITE)
+		return -EACCES;
+	return 0;
+}
+
+static const struct vm_operations_struct seccomp_notify_vm_ops = {
+	.fault = seccomp_notify_fault,
+	.mprotect = seccomp_notify_mprotect,
+};
+
+static int seccomp_notify_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct seccomp_filter *filter = file->private_data;
+
+	if (vma->vm_pgoff || vma->vm_end - vma->vm_start != PAGE_SIZE)
+		return -EINVAL;
+	/* The ring is written by the kernel, so it is shared read-only. */
+	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_WRITE))
+		return -EINVAL;
+	if (!filter->notif || !READ_ONCE(filter->notif->ring_page))
+		return -ENXIO;
+
+	vma->vm_ops = &seccomp_notify_vm_ops;
+	vma->vm_private_data = filter;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return 0;
+}
+
 static const struct file_operations seccomp_notify_ops = {
 	.poll = seccomp_notify_poll,
 	.release = seccomp_notify_release,
 	.unlocked_ioctl = seccomp_notify_ioctl,
 	.compat_ioctl = seccomp_notify_ioctl,
+	.mmap = seccomp_notify_mmap,
 };
 
 static struct file *init_listener(struct seccomp_filter *filter)
@@ -1909,6 +2090,7 @@ static struct file *init_listener(struct seccomp_filter *filter)
 
 	filter->notif->next_id = get_random_u64();
 	INIT_LIST_HEAD(&filter->notif->notifications);
+	init_waitqueue_head(&filter->notif->ring_wqh);
 
 	ret = anon_inode_getfile("seccomp notify", &seccomp_notify_ops,
 				 filter, O_RDWR);
