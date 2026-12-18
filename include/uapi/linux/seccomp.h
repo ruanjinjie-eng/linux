@@ -193,4 +193,14 @@ struct seccomp_notif_ring_setup {
 #define SECCOMP_IOCTL_NOTIF_RING_SETUP \
 	SECCOMP_IOW(5, struct seccomp_notif_ring_setup)
 
+/*
+ * Apply the same reply as SECCOMP_IOCTL_NOTIF_SEND, then wait until another
+ * event is published to the ring or a signal arrives. Returns 0 when an event
+ * is ready and -EINTR if the wait is interrupted; the reply is applied in
+ * both cases. Reply errors are returned without waiting, and -ENXIO is
+ * returned when the ring is not set up.
+ */
+#define SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT \
+	SECCOMP_IOWR(6, struct seccomp_notif_resp)
+
 #endif /* _UAPI_LINUX_SECCOMP_H */

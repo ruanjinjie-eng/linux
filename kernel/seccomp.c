@@ -152,9 +152,8 @@ struct seccomp_kaddfd {
  * @ring_page: Shared ring page, or NULL when the ring is not set up.
  * @ring_nr_slots: Number of events in @ring_page.
  * @ring_slots: Bitmap of ring slots owned by active notifications.
- * @ring_wqh: Wait queue for pollers watching the shared ring. Kept
- *            separate from @filter->wqh so ring events do not wake
- *            SECCOMP_IOCTL_NOTIF_RECV waiters.
+ * @ring_ready: Number of events published in @ring_page, read locklessly to
+ *              find pending events.
  */
 
 struct notification {
@@ -165,7 +164,7 @@ struct notification {
 	struct page *ring_page;
 	u32 ring_nr_slots;
 	DECLARE_BITMAP(ring_slots, SECCOMP_NOTIF_RING_MAX_SLOTS);
-	wait_queue_head_t ring_wqh;
+	atomic_t ring_ready;
 };
 
 #ifdef SECCOMP_ARCH_NATIVE
@@ -249,6 +248,8 @@ struct seccomp_filter {
 	struct notification *notif;
 	struct mutex notify_lock;
 	wait_queue_head_t wqh;
+	/* Separate from @wqh so ring events do not wake RECV waiters. */
+	wait_queue_head_t ring_wqh;
 };
 
 /* Limit any path through the tree to 256KB worth of instructions. */
@@ -551,6 +552,9 @@ static void __seccomp_filter_orphan(struct seccomp_filter *orig)
 	while (orig && refcount_dec_and_test(&orig->users)) {
 		if (waitqueue_active(&orig->wqh))
 			wake_up_poll(&orig->wqh, EPOLLHUP);
+		/* Ring waiters recheck @users once woken. */
+		if (waitqueue_active(&orig->ring_wqh))
+			wake_up_poll(&orig->ring_wqh, EPOLLHUP);
 		orig = orig->prev;
 	}
 }
@@ -725,6 +729,7 @@ static struct seccomp_filter *seccomp_prepare_filter(struct sock_fprog *fprog)
 	refcount_set(&sfilter->refs, 1);
 	refcount_set(&sfilter->users, 1);
 	init_waitqueue_head(&sfilter->wqh);
+	init_waitqueue_head(&sfilter->ring_wqh);
 
 	return sfilter;
 }
@@ -1153,6 +1158,7 @@ static void seccomp_ring_clear(struct seccomp_filter *filter,
 	WRITE_ONCE(ring->events[knotif->ring_idx].state,
 		   SECCOMP_NOTIF_RING_FREE);
 	clear_bit(knotif->ring_idx, filter->notif->ring_slots);
+	atomic_dec(&filter->notif->ring_ready);
 	knotif->ring_idx = -1;
 }
 
@@ -1181,6 +1187,7 @@ static void seccomp_ring_publish(struct seccomp_filter *filter,
 	smp_wmb();
 	WRITE_ONCE(event->state, SECCOMP_NOTIF_RING_READY);
 	set_bit(idx, notif->ring_slots);
+	atomic_inc(&notif->ring_ready);
 	knotif->ring_idx = idx;
 	knotif->state = SECCOMP_NOTIFY_SENT;
 }
@@ -1256,7 +1263,7 @@ static int seccomp_do_user_notification(int this_syscall,
 		atomic_inc(&match->notif->requests);
 	{
 		wait_queue_head_t *wqh = n.ring_idx < 0 ? &match->wqh :
-						      &match->notif->ring_wqh;
+						      &match->ring_wqh;
 
 		if (match->notif->flags & SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
 			wake_up_poll_on_current_cpu(wqh, EPOLLIN | EPOLLRDNORM);
@@ -1751,6 +1758,34 @@ out:
 	return ret;
 }
 
+static long seccomp_notify_ring_reply_wait(struct seccomp_filter *filter,
+					   void __user *buf)
+{
+	struct notification *notif = filter->notif;
+	long ret;
+
+	if (!READ_ONCE(notif->ring_page))
+		return -ENXIO;
+
+	ret = seccomp_notify_send(filter, buf);
+	if (ret)
+		return ret;
+
+	while (!atomic_read(&notif->ring_ready)) {
+		if (signal_pending(current))
+			return -EINTR;
+		if (refcount_read(&filter->users) == 0)
+			return -ENOENT;
+		ret = wait_event_interruptible(filter->ring_wqh,
+					       atomic_read(&notif->ring_ready) ||
+					       refcount_read(&filter->users) == 0 ||
+					       signal_pending(current));
+		if (ret)
+			return -EINTR;
+	}
+	return 0;
+}
+
 static long seccomp_notify_id_valid(struct seccomp_filter *filter,
 				    void __user *buf)
 {
@@ -1974,6 +2009,8 @@ static long seccomp_notify_ioctl(struct file *file, unsigned int cmd,
 		return seccomp_notify_set_flags(filter, arg);
 	case SECCOMP_IOCTL_NOTIF_RING_SETUP:
 		return seccomp_notify_ring_setup(filter, buf);
+	case SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT:
+		return seccomp_notify_ring_reply_wait(filter, buf);
 	}
 
 	/* Extensible Argument ioctls */
@@ -1994,7 +2031,7 @@ static __poll_t seccomp_notify_poll(struct file *file,
 	struct seccomp_knotif *cur;
 
 	poll_wait(file, &filter->wqh, poll_tab);
-	poll_wait(file, &filter->notif->ring_wqh, poll_tab);
+	poll_wait(file, &filter->ring_wqh, poll_tab);
 
 	if (mutex_lock_interruptible(&filter->notify_lock) < 0)
 		return EPOLLERR;
@@ -2090,7 +2127,7 @@ static struct file *init_listener(struct seccomp_filter *filter)
 
 	filter->notif->next_id = get_random_u64();
 	INIT_LIST_HEAD(&filter->notif->notifications);
-	init_waitqueue_head(&filter->notif->ring_wqh);
+	atomic_set(&filter->notif->ring_ready, 0);
 
 	ret = anon_inode_getfile("seccomp notify", &seccomp_notify_ops,
 				 filter, O_RDWR);
