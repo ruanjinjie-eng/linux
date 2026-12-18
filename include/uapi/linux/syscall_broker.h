@@ -86,4 +86,24 @@ struct syscall_broker_regs {
 #define SYSCALL_BROKER_IOC_SET_REGS \
 	_IOW('B', 0x04, struct syscall_broker_regs)
 
+/*
+ * Install a descriptor from the supervisor into the tracee's file table.
+ * @srcfd refers to the supervisor's descriptor; @newfd_flags may only be
+ * O_CLOEXEC. With SETFD the descriptor replaces @newfd in the tracee,
+ * otherwise the lowest free descriptor is used. With SEND a successful
+ * install also completes the event with the new descriptor as its result.
+ */
+struct syscall_broker_addfd {
+	__u64	id;
+	__u32	flags;
+	__u32	srcfd;
+	__u32	newfd;
+	__u32	newfd_flags;
+};
+
+#define SYSCALL_BROKER_ADDFD_FLAG_SETFD	0x1
+#define SYSCALL_BROKER_ADDFD_FLAG_SEND	0x2
+#define SYSCALL_BROKER_IOC_ADDFD \
+	_IOW('B', 0x05, struct syscall_broker_addfd)
+
 #endif /* _UAPI_LINUX_SYSCALL_BROKER_H */

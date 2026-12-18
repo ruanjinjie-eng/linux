@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/anon_inodes.h>
+#include <linux/completion.h>
+#include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
+#include <linux/limits.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
@@ -34,11 +37,22 @@
 #define SYSCALL_BROKER_ARCH_REGS	0
 #endif
 
+struct syscall_broker_addfd_req {
+	struct completion	done;
+	struct file		*file;
+	u32			flags;
+	u32			newfd;
+	u32			newfd_flags;
+	s64			ret;
+};
+
 struct syscall_broker_slot {
 	wait_queue_head_t		wait;
 	struct syscall_broker_regs	regs;
+	struct syscall_broker_addfd_req	*addfd;
 	u64				id;
 	s64				result;
+	bool				addfd_busy;
 	bool				active;
 	bool				replied;
 	bool				run_syscall;
@@ -261,6 +275,8 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 			slot->replied = false;
 			slot->run_syscall = false;
 			slot->regs_changed = false;
+			slot->addfd = NULL;
+			slot->addfd_busy = false;
 			slot->id = id;
 			broker_save_regs(regs, &slot->regs, id);
 			WRITE_ONCE(b->task_cpu, raw_smp_processor_id());
@@ -308,11 +324,51 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 		broker_spin_replied(slot);
 
 	for (;;) {
-		if (!READ_ONCE(slot->replied) && !signal_pending(current))
+		if (!READ_ONCE(slot->replied) && !READ_ONCE(slot->addfd) &&
+		    !signal_pending(current))
 			wait_event_interruptible(slot->wait,
 						 READ_ONCE(slot->replied) ||
-							 signal_pending(current));
+						 READ_ONCE(slot->addfd) ||
+						 signal_pending(current));
 		spin_lock_irqsave(&b->lock, flags);
+		if (slot->addfd) {
+			struct syscall_broker_addfd_req *addfd = slot->addfd;
+			struct file *addfd_file;
+			u32 addfd_flags, addfd_newfd_flags;
+			int newfd;
+			long addfd_ret;
+			bool setfd, send;
+
+			slot->addfd = NULL;
+			slot->addfd_busy = true;
+			spin_unlock_irqrestore(&b->lock, flags);
+
+			addfd_file = addfd->file;
+			addfd_flags = addfd->flags;
+			addfd_newfd_flags = addfd->newfd_flags;
+			newfd = addfd->newfd;
+			setfd = addfd_flags & SYSCALL_BROKER_ADDFD_FLAG_SETFD;
+			send = addfd_flags & SYSCALL_BROKER_ADDFD_FLAG_SEND;
+			if (setfd)
+				addfd_ret = receive_fd_replace(newfd, addfd_file,
+							       addfd_newfd_flags);
+			else
+				addfd_ret = receive_fd(addfd_file, NULL,
+						       addfd_newfd_flags);
+			spin_lock_irqsave(&b->lock, flags);
+			slot->addfd_busy = false;
+			if (send && addfd_ret >= 0) {
+				slot->result = addfd_ret;
+				slot->run_syscall = false;
+				WRITE_ONCE(slot->replied, true);
+				b->nr_pending--;
+				broker_set_state(b, idx, SYSCALL_BROKER_FREE);
+			}
+			spin_unlock_irqrestore(&b->lock, flags);
+			addfd->ret = addfd_ret;
+			complete(&addfd->done);
+			continue;
+		}
 		if (!slot->replied) {
 			if (!signal_pending(current)) {
 				spin_unlock_irqrestore(&b->lock, flags);
@@ -376,6 +432,7 @@ static long broker_do_reply(struct syscall_broker *b,
 	struct syscall_broker_slot *slot = NULL;
 	unsigned long flags;
 	unsigned int idx;
+	long ret = -ENOENT;
 
 	spin_lock_irqsave(&b->lock, flags);
 	for (idx = 0; idx < b->nr_slots; idx++) {
@@ -384,6 +441,10 @@ static long broker_do_reply(struct syscall_broker *b,
 		if (!candidate->active || candidate->replied ||
 		    candidate->id != rpl->id)
 			continue;
+		if (candidate->addfd || candidate->addfd_busy) {
+			ret = -EBUSY;
+			break;
+		}
 		slot = candidate;
 		slot->result = rpl->result;
 		slot->run_syscall = rpl->flags & SYSCALL_BROKER_REPLY_CONTINUE;
@@ -391,12 +452,13 @@ static long broker_do_reply(struct syscall_broker *b,
 		WRITE_ONCE(b->sup_cpu, raw_smp_processor_id());
 		b->nr_pending--;
 		broker_set_state(b, idx, SYSCALL_BROKER_FREE);
+		ret = 0;
 		break;
 	}
 	spin_unlock_irqrestore(&b->lock, flags);
 
-	if (!slot)
-		return -ENOENT;
+	if (ret)
+		return ret;
 	wake_up_interruptible(&slot->wait);
 	return 0;
 }
@@ -463,6 +525,76 @@ static long broker_set_regs(struct syscall_broker *b, void __user *arg)
 	return ret;
 }
 
+static long broker_addfd(struct syscall_broker *b, void __user *arg)
+{
+	struct syscall_broker_addfd addfd;
+	struct syscall_broker_addfd_req req;
+	struct syscall_broker_slot *slot;
+	unsigned long flags;
+	unsigned int idx;
+	long ret;
+
+	if (copy_from_user(&addfd, arg, sizeof(addfd)))
+		return -EFAULT;
+	if (addfd.flags & ~(SYSCALL_BROKER_ADDFD_FLAG_SETFD |
+			    SYSCALL_BROKER_ADDFD_FLAG_SEND))
+		return -EINVAL;
+	if (addfd.newfd_flags & ~O_CLOEXEC)
+		return -EINVAL;
+	if (addfd.newfd && !(addfd.flags & SYSCALL_BROKER_ADDFD_FLAG_SETFD))
+		return -EINVAL;
+	if (addfd.srcfd > INT_MAX)
+		return -EBADF;
+
+	memset(&req, 0, sizeof(req));
+	req.file = fget_raw(addfd.srcfd);
+	if (!req.file)
+		return -EBADF;
+	req.flags = addfd.flags;
+	req.newfd = addfd.newfd;
+	req.newfd_flags = addfd.newfd_flags;
+	init_completion(&req.done);
+
+	ret = -ENOENT;
+	spin_lock_irqsave(&b->lock, flags);
+	for (idx = 0; idx < b->nr_slots; idx++) {
+		slot = &b->slots[idx];
+		if (!slot->active || slot->replied || slot->id != addfd.id)
+			continue;
+		if (slot->addfd || slot->addfd_busy) {
+			ret = -EBUSY;
+			break;
+		}
+		slot->addfd = &req;
+		spin_unlock_irqrestore(&b->lock, flags);
+		wake_up_interruptible(&slot->wait);
+
+		ret = wait_for_completion_interruptible(&req.done);
+		if (ret) {
+			spin_lock_irqsave(&b->lock, flags);
+			if (slot->addfd == &req) {
+				slot->addfd = NULL;
+				spin_unlock_irqrestore(&b->lock, flags);
+				ret = -EINTR;
+				goto out;
+			}
+			spin_unlock_irqrestore(&b->lock, flags);
+			/*
+			 * The tracee took the request, so wait for it to finish
+			 * before the stack frame goes away.
+			 */
+			wait_for_completion(&req.done);
+		}
+		ret = req.ret;
+		goto out;
+	}
+	spin_unlock_irqrestore(&b->lock, flags);
+
+out:
+	fput(req.file);
+	return ret;
+}
+
 static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -474,6 +606,8 @@ static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 		return broker_get_regs(b, (void __user *)arg);
 	if (cmd == SYSCALL_BROKER_IOC_SET_REGS)
 		return broker_set_regs(b, (void __user *)arg);
+	if (cmd == SYSCALL_BROKER_IOC_ADDFD)
+		return broker_addfd(b, (void __user *)arg);
 	if (cmd != SYSCALL_BROKER_IOC_REPLY &&
 	    cmd != SYSCALL_BROKER_IOC_REPLY_WAIT)
 		return -ENOTTY;
