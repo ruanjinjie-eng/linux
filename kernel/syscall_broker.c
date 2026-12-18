@@ -26,13 +26,23 @@
 
 #define SYSCALL_BROKER_SPIN_NS		5000ULL
 
+#if defined(CONFIG_ARM64)
+#define SYSCALL_BROKER_ARCH_REGS	SYSCALL_BROKER_MAX_REGS
+#elif defined(CONFIG_X86_64)
+#define SYSCALL_BROKER_ARCH_REGS	21
+#else
+#define SYSCALL_BROKER_ARCH_REGS	0
+#endif
+
 struct syscall_broker_slot {
-	wait_queue_head_t	wait;
-	u64			id;
-	s64			result;
-	bool			active;
-	bool			replied;
-	bool			run_syscall;
+	wait_queue_head_t		wait;
+	struct syscall_broker_regs	regs;
+	u64				id;
+	s64				result;
+	bool				active;
+	bool				replied;
+	bool				run_syscall;
+	bool				regs_changed;
 };
 
 struct syscall_broker {
@@ -118,6 +128,100 @@ static void broker_fill_event(struct syscall_broker_event *ev,
 	ev->state = SYSCALL_BROKER_FREE;
 }
 
+static void broker_save_regs(struct pt_regs *regs,
+			     struct syscall_broker_regs *out, u64 id)
+{
+	memset(out, 0, sizeof(*out));
+	out->id = id;
+	out->arch = syscall_get_arch(current);
+	out->nr = syscall_get_nr(current, regs);
+#if defined(CONFIG_ARM64)
+	if (out->arch == AUDIT_ARCH_AARCH64) {
+		int i;
+
+		for (i = 0; i < 31; i++)
+			out->regs[i] = regs->regs[i];
+		out->regs[31] = regs->sp;
+		out->regs[32] = regs->pc;
+		out->regs[33] = regs->pstate;
+		out->nr_regs = SYSCALL_BROKER_ARCH_REGS;
+	}
+#elif defined(CONFIG_X86_64)
+	if (out->arch == AUDIT_ARCH_X86_64) {
+		out->regs[0] = regs->r15;
+		out->regs[1] = regs->r14;
+		out->regs[2] = regs->r13;
+		out->regs[3] = regs->r12;
+		out->regs[4] = regs->bp;
+		out->regs[5] = regs->bx;
+		out->regs[6] = regs->r11;
+		out->regs[7] = regs->r10;
+		out->regs[8] = regs->r9;
+		out->regs[9] = regs->r8;
+		out->regs[10] = regs->ax;
+		out->regs[11] = regs->cx;
+		out->regs[12] = regs->dx;
+		out->regs[13] = regs->si;
+		out->regs[14] = regs->di;
+		out->regs[15] = regs->orig_ax;
+		out->regs[16] = regs->ip;
+		out->regs[17] = regs->csx;
+		out->regs[18] = regs->flags;
+		out->regs[19] = regs->sp;
+		out->regs[20] = regs->ssx;
+		out->nr_regs = SYSCALL_BROKER_ARCH_REGS;
+	}
+#endif
+}
+
+static int broker_apply_regs(struct pt_regs *regs,
+			     const struct syscall_broker_regs *in)
+{
+	if (in->arch != syscall_get_arch(current) ||
+	    in->nr_regs != SYSCALL_BROKER_ARCH_REGS || !in->nr_regs ||
+	    (s64)(int)in->nr != in->nr)
+		return -EOPNOTSUPP;
+
+#if defined(CONFIG_ARM64)
+	{
+		int i;
+
+		for (i = 0; i < 31; i++)
+			regs->regs[i] = in->regs[i];
+		regs->sp = in->regs[31];
+		regs->pc = in->regs[32];
+		regs->pstate = in->regs[33];
+		regs->orig_x0 = regs->regs[0];
+	}
+#elif defined(CONFIG_X86_64)
+	regs->r15 = in->regs[0];
+	regs->r14 = in->regs[1];
+	regs->r13 = in->regs[2];
+	regs->r12 = in->regs[3];
+	regs->bp = in->regs[4];
+	regs->bx = in->regs[5];
+	regs->r11 = in->regs[6];
+	regs->r10 = in->regs[7];
+	regs->r9 = in->regs[8];
+	regs->r8 = in->regs[9];
+	regs->ax = in->regs[10];
+	regs->cx = in->regs[11];
+	regs->dx = in->regs[12];
+	regs->si = in->regs[13];
+	regs->di = in->regs[14];
+	regs->orig_ax = in->regs[15];
+	regs->ip = in->regs[16];
+	regs->csx = in->regs[17];
+	regs->flags = in->regs[18];
+	regs->sp = in->regs[19];
+	regs->ssx = in->regs[20];
+#endif
+	syscall_set_nr(current, regs, (int)in->nr);
+	if ((int)in->nr == -1)
+		syscall_set_return_value(current, regs, -ENOSYS, 0);
+	return 0;
+}
+
 long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 {
 	struct syscall_broker_event ev;
@@ -128,7 +232,9 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 	unsigned int idx;
 	u64 id;
 	s64 result;
+	struct syscall_broker_regs saved_regs;
 	long ret;
+	bool regs_changed;
 
 	*run_syscall = false;
 	file = fget(fd);
@@ -154,7 +260,9 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 			slot->active = true;
 			slot->replied = false;
 			slot->run_syscall = false;
+			slot->regs_changed = false;
 			slot->id = id;
+			broker_save_regs(regs, &slot->regs, id);
 			WRITE_ONCE(b->task_cpu, raw_smp_processor_id());
 			b->nr_active++;
 			b->nr_pending++;
@@ -216,6 +324,7 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 			 * lock and is handled by the branch above.
 			 */
 			slot->active = false;
+			slot->regs_changed = false;
 			b->nr_active--;
 			b->nr_pending--;
 			broker_set_state(b, idx, SYSCALL_BROKER_FREE);
@@ -226,12 +335,23 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd, bool *run_syscall)
 		}
 		result = slot->result;
 		*run_syscall = slot->run_syscall;
+		regs_changed = slot->regs_changed;
+		if (regs_changed)
+			saved_regs = slot->regs;
 		slot->active = false;
 		slot->replied = false;
 		slot->run_syscall = false;
+		slot->regs_changed = false;
 		b->nr_active--;
 		spin_unlock_irqrestore(&b->lock, flags);
 		wake_up_interruptible(&b->free_wq);
+		if (regs_changed) {
+			ret = broker_apply_regs(regs, &saved_regs);
+			if (ret) {
+				*run_syscall = false;
+				result = ret;
+			}
+		}
 		ret = result;
 		break;
 	}
@@ -281,6 +401,68 @@ static long broker_do_reply(struct syscall_broker *b,
 	return 0;
 }
 
+static long broker_get_regs(struct syscall_broker *b, void __user *arg)
+{
+	struct syscall_broker_regs regs;
+	struct syscall_broker_slot *slot;
+	unsigned long flags;
+	unsigned int idx;
+	bool found = false;
+
+	if (copy_from_user(&regs, arg, sizeof(regs)))
+		return -EFAULT;
+
+	spin_lock_irqsave(&b->lock, flags);
+	for (idx = 0; idx < b->nr_slots; idx++) {
+		slot = &b->slots[idx];
+		if (slot->active && !slot->replied && slot->id == regs.id) {
+			regs = slot->regs;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&b->lock, flags);
+
+	if (!found)
+		return -ENOENT;
+	if (copy_to_user(arg, &regs, sizeof(regs)))
+		return -EFAULT;
+	return 0;
+}
+
+static long broker_set_regs(struct syscall_broker *b, void __user *arg)
+{
+	struct syscall_broker_regs regs;
+	struct syscall_broker_slot *slot;
+	unsigned long flags;
+	unsigned int idx;
+	long ret = -ENOENT;
+
+	if (copy_from_user(&regs, arg, sizeof(regs)))
+		return -EFAULT;
+	if ((s64)(int)regs.nr != regs.nr)
+		return -EINVAL;
+
+	spin_lock_irqsave(&b->lock, flags);
+	for (idx = 0; idx < b->nr_slots; idx++) {
+		slot = &b->slots[idx];
+		if (!slot->active || slot->replied || slot->id != regs.id)
+			continue;
+		if (!slot->regs.nr_regs || regs.arch != slot->regs.arch ||
+		    regs.nr_regs != slot->regs.nr_regs) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		slot->regs.nr = regs.nr;
+		memcpy(slot->regs.regs, regs.regs, sizeof(regs.regs));
+		slot->regs_changed = true;
+		ret = 0;
+		break;
+	}
+	spin_unlock_irqrestore(&b->lock, flags);
+	return ret;
+}
+
 static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -288,6 +470,10 @@ static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 	struct syscall_broker *b = file->private_data;
 	long ret;
 
+	if (cmd == SYSCALL_BROKER_IOC_GET_REGS)
+		return broker_get_regs(b, (void __user *)arg);
+	if (cmd == SYSCALL_BROKER_IOC_SET_REGS)
+		return broker_set_regs(b, (void __user *)arg);
 	if (cmd != SYSCALL_BROKER_IOC_REPLY &&
 	    cmd != SYSCALL_BROKER_IOC_REPLY_WAIT)
 		return -ENOTTY;

@@ -64,4 +64,26 @@ struct syscall_broker_reply {
 #define SYSCALL_BROKER_IOC_REPLY_WAIT \
 	_IOW('B', 0x02, struct syscall_broker_reply)
 
+#define SYSCALL_BROKER_MAX_REGS	34
+
+/*
+ * Register snapshot of an active event, in struct pt_regs order for @arch:
+ * arm64: regs[0..30] are x0..x30, regs[31] sp, regs[32] pc, regs[33] pstate.
+ * x86_64: regs[0..20] are the 21 struct pt_regs fields from r15 to ss.
+ * @nr is the syscall number and overrides the arch's syscall number register
+ * when written through SYSCALL_BROKER_IOC_SET_REGS.
+ */
+struct syscall_broker_regs {
+	__u64	id;
+	__u32	nr_regs;
+	__u32	arch;
+	__s64	nr;
+	__u64	regs[SYSCALL_BROKER_MAX_REGS];
+};
+
+#define SYSCALL_BROKER_IOC_GET_REGS \
+	_IOWR('B', 0x03, struct syscall_broker_regs)
+#define SYSCALL_BROKER_IOC_SET_REGS \
+	_IOW('B', 0x04, struct syscall_broker_regs)
+
 #endif /* _UAPI_LINUX_SYSCALL_BROKER_H */
