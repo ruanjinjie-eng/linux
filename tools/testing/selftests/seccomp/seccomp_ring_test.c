@@ -681,4 +681,52 @@ TEST(ring_addfd_send)
 	close(pipefd[1]);
 }
 
+TEST(bpf_policy_dispatch)
+{
+	struct tracee_pair t = {
+		.pid = -1,
+		.listen_fd = -1,
+		.go_wr = -1,
+		.res_rd = -1,
+	};
+	struct seccomp_notif_ring_event *ev;
+	struct seccomp_notif_ring *ring;
+	struct tracee_result r;
+	pid_t parent;
+
+	parent = getpid();
+	ASSERT_EQ(0, spawn_tracees(&t, 1));
+	ASSERT_GE(t.listen_fd, 0);
+	ASSERT_EQ(0, setup_ring(t.listen_fd, 8));
+	ring = map_ring(t.listen_fd);
+	ASSERT_NE(NULL, ring);
+
+	/* SECCOMP_RET_ERRNO: denied by the filter without a notification. */
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETUID, 1));
+	ASSERT_EQ(0, read_result(&t, &r));
+	EXPECT_EQ(-1, r.ret);
+	EXPECT_EQ(EPERM, r.err);
+	EXPECT_EQ(NULL, ring_find_ready(ring));
+
+	/* SECCOMP_RET_ALLOW: runs in the kernel. */
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETPPID, 1));
+	ASSERT_EQ(0, read_result(&t, &r));
+	EXPECT_EQ(parent, r.ret);
+	EXPECT_EQ(0, r.err);
+	EXPECT_EQ(NULL, ring_find_ready(ring));
+
+	/* SECCOMP_RET_USER_NOTIF: published into the ring. */
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETPID, 1));
+	ev = ring_wait_ready(ring, 5000);
+	ASSERT_NE(NULL, ev);
+	ASSERT_EQ(0, notif_reply(t.listen_fd, ev->id, 0x77, 0, 0));
+	ASSERT_EQ(0, read_result(&t, &r));
+	EXPECT_EQ(0x77, r.ret);
+	EXPECT_EQ(0, r.err);
+
+	ASSERT_EQ(0, send_triggers(&t, TRIG_EXIT, 1));
+	ASSERT_EQ(0, stop_tracees(&t));
+	munmap(ring, ring_page_size());
+}
+
 TEST_HARNESS_MAIN
