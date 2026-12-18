@@ -326,6 +326,64 @@ above in this document: all arguments being read from the tracee's memory
 should be read into the tracer's memory before any policy decisions are made.
 This allows for an atomic decision on syscall arguments.
 
+Shared notification ring
+------------------------
+
+A supervisor can avoid one ioctl per event by setting up a shared ring on
+the notification fd:
+
+.. code-block:: c
+
+    struct seccomp_notif_ring_setup {
+        __u32 nr_slots;
+        __u32 flags;
+    };
+
+    ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RING_SETUP, &setup);
+
+``nr_slots`` must be between 1 and ``SECCOMP_NOTIF_RING_MAX_SLOTS`` (32)
+and ``flags`` must be zero.  Setup succeeds once per listener and
+allocates one page mapped read-only shared:
+
+.. code-block:: c
+
+    struct seccomp_notif_ring_event {
+        __u64 id;
+        __u32 pid;
+        __u32 state;
+        struct seccomp_data data;
+    };
+
+    struct seccomp_notif_ring {
+        __u32 version;
+        __u32 nr_slots;
+        __u32 reserved[2];
+        struct seccomp_notif_ring_event events[];
+    };
+
+    ring = mmap(NULL, page_size, PROT_READ, MAP_SHARED, listener_fd, 0);
+
+When a filtered syscall raises a notification and a ring slot is free, the
+kernel writes the event ``id``, ``pid`` and ``data`` into the slot and
+publishes it by storing ``SECCOMP_NOTIF_RING_READY`` in ``state`` after a
+write barrier.  The notification is already in the received state, so the
+supervisor replies with the existing ``SECCOMP_IOCTL_NOTIF_SEND`` or
+``SECCOMP_IOCTL_NOTIF_ADDFD`` ioctl using the event ``id``.  Replying,
+completing an ADDFD with ``SECCOMP_ADDFD_FLAG_SEND``, aborting by signal or
+tearing down the listener sets the slot state back to
+``SECCOMP_NOTIF_RING_FREE`` and releases the slot.  A supervisor should copy
+the fields it needs before replying, because the slot can be reused once the
+reply is accepted.
+
+``poll()`` reports ``EPOLLIN | EPOLLRDNORM`` while a ring slot is ready.
+Events that find a full ring stay pending and are received with
+``SECCOMP_IOCTL_NOTIF_RECV`` as usual.  The ring only transports
+``SECCOMP_RET_USER_NOTIF`` events; the filter still selects between that
+action, ``SECCOMP_RET_ERRNO``, ``SECCOMP_RET_ALLOW`` and the other actions
+from the same ``struct seccomp_data``.  The mapping keeps a reference to the
+listener file, so the ring stays alive until the mapping is removed even if
+the descriptor is closed.
+
 Sysctls
 =======
 
