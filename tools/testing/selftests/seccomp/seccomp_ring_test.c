@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,6 +80,11 @@ struct seccomp_notif_ring_setup {
 
 #define SECCOMP_IOCTL_NOTIF_RING_SETUP \
 	_IOW('!', 5, struct seccomp_notif_ring_setup)
+#endif
+
+#ifndef SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT
+#define SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT \
+	_IOWR('!', 6, struct seccomp_notif_resp)
 #endif
 
 #ifndef SECCOMP_ADDFD_FLAG_SEND
@@ -380,6 +387,22 @@ ring_find_ready(struct seccomp_notif_ring *ring)
 	return NULL;
 }
 
+static unsigned int
+ring_collect_ready(struct seccomp_notif_ring *ring,
+		   struct seccomp_notif_ring_event *out, unsigned int max)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ring->nr_slots && n < max; i++) {
+		uint32_t state = __atomic_load_n(&ring->events[i].state,
+						 __ATOMIC_ACQUIRE);
+
+		if (state == SECCOMP_NOTIF_RING_READY)
+			out[n++] = ring->events[i];
+	}
+	return n;
+}
+
 static struct seccomp_notif_ring_event *
 ring_wait_ready(struct seccomp_notif_ring *ring, int timeout_ms)
 {
@@ -424,6 +447,19 @@ static int notif_reply(int fd, uint64_t id, int64_t val, int32_t error,
 	};
 
 	return ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+}
+
+static int notif_reply_wait(int fd, uint64_t id, int64_t val, int32_t error,
+			    uint32_t flags)
+{
+	struct seccomp_notif_resp resp = {
+		.id = id,
+		.val = val,
+		.error = error,
+		.flags = flags,
+	};
+
+	return ioctl(fd, SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT, &resp);
 }
 
 TEST(ring_setup_and_mmap)
@@ -789,6 +825,164 @@ TEST(ring_poll_wakeup)
 
 	close(epfd);
 	ASSERT_EQ(0, send_triggers(&t, TRIG_EXIT, 1));
+	ASSERT_EQ(0, stop_tracees(&t));
+	munmap(ring, ring_page_size());
+}
+
+struct delayed_tracee_action {
+	unsigned int	delay_ms;
+	pthread_t	target;
+	int		signo;
+	int		go_wr;
+};
+
+static void sigusr1_handler(int sig)
+{
+	(void)sig;
+}
+
+static void *delayed_tracee_action_fn(void *arg)
+{
+	struct delayed_tracee_action *d = arg;
+
+	usleep(d->delay_ms * 1000);
+	if (d->signo) {
+		pthread_kill(d->target, d->signo);
+	} else {
+		char cmd = TRIG_GETPID;
+
+		if (write(d->go_wr, &cmd, 1) != 1)
+			return (void *)-1;
+	}
+	return NULL;
+}
+
+TEST(ring_reply_wait)
+{
+	struct tracee_pair t = {
+		.pid = -1,
+		.listen_fd = -1,
+		.go_wr = -1,
+		.res_rd = -1,
+	};
+	struct seccomp_notif_ring_event evs[2], *ev;
+	struct delayed_tracee_action d;
+	struct seccomp_notif_ring *ring;
+	struct sigaction sa = { .sa_handler = sigusr1_handler };
+	struct sigaction old;
+	struct tracee_result r;
+	pthread_t helper;
+	uint64_t deadline;
+	int64_t sum;
+	unsigned int n;
+	int i;
+
+	ASSERT_EQ(0, sigaction(SIGUSR1, &sa, &old));
+	ASSERT_EQ(0, spawn_tracees(&t, 2));
+	ASSERT_GE(t.listen_fd, 0);
+	EXPECT_EQ(-1, notif_reply_wait(t.listen_fd, ~0ULL, 0, 0, 0));
+	EXPECT_EQ(ENXIO, errno);
+	ASSERT_EQ(0, setup_ring(t.listen_fd, 8));
+	ring = map_ring(t.listen_fd);
+	ASSERT_NE(NULL, ring);
+
+	EXPECT_EQ(-1, notif_reply_wait(t.listen_fd, ~0ULL, 0, 0, 0));
+	EXPECT_EQ(ENOENT, errno);
+
+	/* A reply that leaves another event pending returns without waiting. */
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETPID, 2));
+	deadline = now_ms() + 5000;
+	while ((n = ring_collect_ready(ring, evs, 2)) < 2) {
+		if (now_ms() >= deadline)
+			break;
+		usleep(1000);
+	}
+	ASSERT_EQ(2u, n);
+	EXPECT_EQ(0, notif_reply_wait(t.listen_fd, evs[0].id, 0x41, 0, 0));
+	EXPECT_EQ(0, notif_reply(t.listen_fd, evs[1].id, 0x42, 0, 0));
+	sum = 0;
+	for (i = 0; i < 2; i++) {
+		ASSERT_EQ(0, read_result(&t, &r));
+		EXPECT_EQ(0, r.err);
+		sum += r.ret;
+	}
+	EXPECT_EQ(0x41 + 0x42, sum);
+
+	/* Waiting with nothing pending returns when the next event arrives. */
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETPID, 1));
+	ev = ring_wait_ready(ring, 5000);
+	ASSERT_NE(NULL, ev);
+	d.go_wr = t.go_wr;
+	d.target = pthread_self();
+	d.signo = 0;
+	d.delay_ms = 30;
+	ASSERT_EQ(0, pthread_create(&helper, NULL, delayed_tracee_action_fn, &d));
+	EXPECT_EQ(0, notif_reply_wait(t.listen_fd, ev->id, 0x51, 0, 0));
+	pthread_join(helper, NULL);
+	ev = ring_wait_ready(ring, 5000);
+	ASSERT_NE(NULL, ev);
+	EXPECT_EQ(0, notif_reply(t.listen_fd, ev->id, 0x52, 0, 0));
+	sum = 0;
+	for (i = 0; i < 2; i++) {
+		ASSERT_EQ(0, read_result(&t, &r));
+		EXPECT_EQ(0, r.err);
+		sum += r.ret;
+	}
+	EXPECT_EQ(0x51 + 0x52, sum);
+
+	/* A signal ends the wait after the reply has been applied. */
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETPID, 1));
+	ev = ring_wait_ready(ring, 5000);
+	ASSERT_NE(NULL, ev);
+	d.go_wr = -1;
+	d.target = pthread_self();
+	d.signo = SIGUSR1;
+	d.delay_ms = 30;
+	ASSERT_EQ(0, pthread_create(&helper, NULL, delayed_tracee_action_fn, &d));
+	EXPECT_EQ(-1, notif_reply_wait(t.listen_fd, ev->id, 0x61, 0, 0));
+	EXPECT_EQ(EINTR, errno);
+	pthread_join(helper, NULL);
+	ASSERT_EQ(0, read_result(&t, &r));
+	EXPECT_EQ(0x61, r.ret);
+	EXPECT_EQ(0, r.err);
+
+	ASSERT_EQ(0, send_triggers(&t, TRIG_EXIT, 2));
+	ASSERT_EQ(0, stop_tracees(&t));
+	munmap(ring, ring_page_size());
+	sigaction(SIGUSR1, &old, NULL);
+}
+
+TEST(ring_reply_wait_tracee_exit)
+{
+	struct tracee_pair t = {
+		.pid = -1,
+		.listen_fd = -1,
+		.go_wr = -1,
+		.res_rd = -1,
+	};
+	struct seccomp_notif_ring_event *ev;
+	struct seccomp_notif_ring *ring;
+	struct tracee_result r;
+
+	ASSERT_EQ(0, spawn_tracees(&t, 1));
+	ASSERT_GE(t.listen_fd, 0);
+	ASSERT_EQ(0, setup_ring(t.listen_fd, 4));
+	ring = map_ring(t.listen_fd);
+	ASSERT_NE(NULL, ring);
+
+	ASSERT_EQ(0, send_triggers(&t, TRIG_GETPID, 1));
+	ev = ring_wait_ready(ring, 5000);
+	ASSERT_NE(NULL, ev);
+
+	/* Closing the trigger pipe lets the tracee exit after the reply. */
+	close(t.go_wr);
+	t.go_wr = -1;
+	EXPECT_EQ(-1, notif_reply_wait(t.listen_fd, ev->id, 0x71, 0, 0));
+	EXPECT_EQ(ENOENT, errno);
+	ASSERT_EQ(0, read_result(&t, &r));
+	EXPECT_EQ(0x71, r.ret);
+	EXPECT_EQ(0, r.err);
+
 	ASSERT_EQ(0, stop_tracees(&t));
 	munmap(ring, ring_page_size());
 }
