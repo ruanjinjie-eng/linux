@@ -11,15 +11,20 @@
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/syscall_broker.h>
 #include <linux/syscalls.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
 #include <uapi/linux/syscall_broker.h>
 
+#include <asm/processor.h>
 #include <asm/syscall.h>
+
+#define SYSCALL_BROKER_SPIN_NS		5000ULL
 
 struct syscall_broker_slot {
 	wait_queue_head_t	wait;
@@ -37,6 +42,8 @@ struct syscall_broker {
 	unsigned int		nr_slots;
 	unsigned int		nr_active;
 	unsigned int		nr_pending;
+	int			sup_cpu;
+	int			task_cpu;
 	u64			next_id;
 	u64			evt_seq;
 	struct syscall_broker_slot slots[];
@@ -66,6 +73,28 @@ static void broker_set_state(struct syscall_broker *b, unsigned int idx, u32 sta
 static bool broker_has_free(struct syscall_broker *b)
 {
 	return READ_ONCE(b->nr_active) < b->nr_slots;
+}
+
+static void broker_spin_replied(struct syscall_broker_slot *slot)
+{
+	u64 end = ktime_get_mono_fast_ns() + SYSCALL_BROKER_SPIN_NS;
+
+	while (!READ_ONCE(slot->replied) && !signal_pending(current)) {
+		if (ktime_get_mono_fast_ns() >= end)
+			break;
+		cpu_relax();
+	}
+}
+
+static void broker_spin_pending(struct syscall_broker *b)
+{
+	u64 end = ktime_get_mono_fast_ns() + SYSCALL_BROKER_SPIN_NS;
+
+	while (!READ_ONCE(b->nr_pending) && !signal_pending(current)) {
+		if (ktime_get_mono_fast_ns() >= end)
+			break;
+		cpu_relax();
+	}
 }
 
 static void broker_fill_event(struct syscall_broker_event *ev,
@@ -123,6 +152,7 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd)
 			slot->active = true;
 			slot->replied = false;
 			slot->id = id;
+			WRITE_ONCE(b->task_cpu, raw_smp_processor_id());
 			b->nr_active++;
 			b->nr_pending++;
 			b->evt_seq++;
@@ -157,10 +187,20 @@ long syscall_broker_dispatch(struct pt_regs *regs, int fd)
 	smp_wmb();
 	wake_up_interruptible(&b->sup_wq);
 
+	/*
+	 * When the supervisor last ran on another CPU, a short spin can take
+	 * its reply without a wait queue round trip. When both share a CPU,
+	 * spin only delays the supervisor running, so go to sleep at once.
+	 */
+	if (READ_ONCE(b->sup_cpu) >= 0 &&
+	    READ_ONCE(b->sup_cpu) != raw_smp_processor_id())
+		broker_spin_replied(slot);
+
 	for (;;) {
-		wait_event_interruptible(slot->wait,
-					 READ_ONCE(slot->replied) ||
-						 signal_pending(current));
+		if (!READ_ONCE(slot->replied) && !signal_pending(current))
+			wait_event_interruptible(slot->wait,
+						 READ_ONCE(slot->replied) ||
+							 signal_pending(current));
 		spin_lock_irqsave(&b->lock, flags);
 		if (!slot->replied) {
 			if (!signal_pending(current)) {
@@ -222,6 +262,7 @@ static long broker_do_reply(struct syscall_broker *b,
 		slot = candidate;
 		slot->result = rpl->result;
 		WRITE_ONCE(slot->replied, true);
+		WRITE_ONCE(b->sup_cpu, raw_smp_processor_id());
 		b->nr_pending--;
 		broker_set_state(b, idx, SYSCALL_BROKER_FREE);
 		break;
@@ -257,6 +298,14 @@ static long syscall_broker_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	if (signal_pending(current))
 		return -EINTR;
+	if (READ_ONCE(b->task_cpu) >= 0 &&
+	    READ_ONCE(b->task_cpu) != raw_smp_processor_id()) {
+		broker_spin_pending(b);
+		if (READ_ONCE(b->nr_pending))
+			return 0;
+		if (signal_pending(current))
+			return -EINTR;
+	}
 	wait_event_interruptible(b->sup_wq,
 				 READ_ONCE(b->nr_pending) ||
 					 signal_pending(current));
@@ -339,6 +388,8 @@ SYSCALL_DEFINE2(syscall_broker_create, unsigned int, nr_slots, unsigned int, fla
 	init_waitqueue_head(&b->sup_wq);
 	init_waitqueue_head(&b->free_wq);
 	b->nr_slots = nr_slots;
+	b->sup_cpu = -1;
+	b->task_cpu = -1;
 	hdr.nr_slots = nr_slots;
 	for (i = 0; i < nr_slots; i++)
 		init_waitqueue_head(&b->slots[i].wait);
