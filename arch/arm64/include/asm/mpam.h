@@ -15,6 +15,8 @@
 DECLARE_STATIC_KEY_FALSE(mpam_enabled);
 DECLARE_PER_CPU(u64, arm64_mpam_default);
 DECLARE_PER_CPU(u64, arm64_mpam_current);
+DECLARE_PER_CPU(u64, arm64_mpam_kernel);
+DECLARE_PER_CPU(u64, arm64_mpam_kernel_mask);
 
 /*
  * The value of the MPAM0_EL1 sysreg when a task is in resctrl's default group.
@@ -63,6 +65,44 @@ static inline void mpam_set_task_partid_pmg(struct task_struct *tsk,
 	WRITE_ONCE(task_thread_info(tsk)->mpam_partid_pmg, regval);
 }
 
+#define MPAM_KERNEL_PARTID	(MPAM1_EL1_PARTID_D | MPAM1_EL1_PARTID_I)
+#define MPAM_KERNEL_PMG		(MPAM1_EL1_PMG_D | MPAM1_EL1_PMG_I)
+
+/*
+ * MPAM1_EL1 labels the requests made at EL1 and MPAM0_EL1 those made at
+ * EL0. A zero mask makes EL1 use the same PARTID and PMG as EL0.
+ */
+static inline u64 mpam_get_el1_regval(int cpu, u64 regval)
+{
+	u64 mask = READ_ONCE(per_cpu(arm64_mpam_kernel_mask, cpu));
+
+	if (!mask) {
+		regval |= MPAM1_EL1_MPAMEN;
+		return regval;
+	}
+
+	regval = (regval & ~mask) |
+		 (READ_ONCE(per_cpu(arm64_mpam_kernel, cpu)) & mask);
+
+	return regval | MPAM1_EL1_MPAMEN;
+}
+
+/*
+ * Set the fields of MPAM1_EL1 selected by the mask from the kernel value,
+ * keeping the task's values in the other fields.
+ */
+static inline void mpam_set_cpu_kernel(u64 regval, u64 mask)
+{
+	int cpu = smp_processor_id();
+
+	WRITE_ONCE(per_cpu(arm64_mpam_kernel, cpu), regval);
+	WRITE_ONCE(per_cpu(arm64_mpam_kernel_mask, cpu), mask);
+
+	regval = READ_ONCE(per_cpu(arm64_mpam_current, cpu));
+	write_sysreg_s(mpam_get_el1_regval(cpu, regval), SYS_MPAM1_EL1);
+	isb();
+}
+
 static inline void mpam_thread_switch(struct task_struct *tsk)
 {
 	u64 oldregval;
@@ -79,7 +119,7 @@ static inline void mpam_thread_switch(struct task_struct *tsk)
 	if (oldregval == regval)
 		return;
 
-	write_sysreg_s(regval | MPAM1_EL1_MPAMEN, SYS_MPAM1_EL1);
+	write_sysreg_s(mpam_get_el1_regval(cpu, regval), SYS_MPAM1_EL1);
 	if (system_supports_sme())
 		write_sysreg_s(regval & (MPAMSM_EL1_PARTID_D | MPAMSM_EL1_PMG_D), SYS_MPAMSM_EL1);
 	isb();

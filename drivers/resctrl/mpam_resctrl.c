@@ -156,11 +156,46 @@ bool resctrl_arch_get_io_alloc_enabled(struct rdt_resource *r)
 	return false;
 }
 
+struct mpam_kmode_cfg {
+	u64 regval;
+	u64 mask;
+};
+
+static void mpam_resctrl_kmode_set_one(void *arg)
+{
+	struct mpam_kmode_cfg *cfg = arg;
+
+	mpam_set_cpu_kernel(cfg->regval, cfg->mask);
+}
+
+/*
+ * The kernel mode is a per-CPU value for the fields of MPAM1_EL1: the
+ * CLOSID maps to the PARTID fields and the RMID to the PMG fields, each
+ * taken from the backing group only when it is assigned to the kernel.
+ * Unlike the RMIDs of the other resctrl architectures, an MPAM monitor
+ * filters on the PARTID and the PMG together, so kernel work counts
+ * towards the monitors of the backing group only when both the CLOSID
+ * and the RMID are assigned.
+ */
 void resctrl_arch_configure_kmode_global(const struct cpumask *cpu_mask,
 					 u32 closid, bool assign_ctrl,
 					 u32 rmid, bool assign_mon,
 					 bool enable)
 {
+	struct mpam_kmode_cfg cfg = { 0 };
+	u32 partid_d, partid_i;
+
+	WARN_ON_ONCE(closid > U16_MAX);
+	WARN_ON_ONCE(rmid > U8_MAX);
+
+	mpam_resctrl_closid_to_partids(closid, &partid_d, &partid_i);
+	cfg.regval = __mpam_regval(partid_d, partid_i, rmid, rmid);
+	if (enable && assign_ctrl)
+		cfg.mask |= MPAM_KERNEL_PARTID;
+	if (enable && assign_mon)
+		cfg.mask |= MPAM_KERNEL_PMG;
+
+	on_each_cpu_mask(cpu_mask, mpam_resctrl_kmode_set_one, &cfg, 1);
 }
 
 void resctrl_arch_pre_mount(void)
@@ -1786,6 +1821,14 @@ int mpam_resctrl_online_cpu(unsigned int cpu)
 	struct mpam_resctrl_res *res;
 	enum resctrl_res_level rid;
 
+	/*
+	 * The CPU may come online with the kernel mode override of an
+	 * earlier use of the mode, for example one deactivated while the
+	 * CPU was offline, or left by a previous kernel. Clear it here:
+	 * resctrl_online_cpu() re-enables the mode when it is active.
+	 */
+	mpam_set_cpu_kernel(0, 0);
+
 	guard(mutex)(&domain_list_lock);
 	for_each_mpam_resctrl_control(res, rid) {
 		struct mpam_resctrl_dom *dom;
@@ -1917,6 +1960,8 @@ int mpam_resctrl_setup(void)
 			 resctrl_arch_alloc_capable(), resctrl_arch_mon_capable());
 		return -EOPNOTSUPP;
 	}
+
+	resctrl_set_kmode_support(RESCTRL_GLOBAL_ENABLE_PER_CPU);
 
 	err = resctrl_init();
 	if (err)
