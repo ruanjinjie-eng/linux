@@ -63,6 +63,23 @@ static DEFINE_MUTEX(domain_list_lock);
 static bool cdp_enabled;
 
 /*
+ * With CDP enabled resctrl halves its CLOSID range and one CLOSID gets the
+ * even and the odd PARTID for the data and code fields.
+ */
+static void mpam_resctrl_closid_to_partids(u32 closid, u32 *partid_d,
+					   u32 *partid_i)
+{
+	if (!cdp_enabled) {
+		*partid_d = closid;
+		*partid_i = closid;
+		return;
+	}
+
+	*partid_d = resctrl_get_config_index(closid, CDP_DATA);
+	*partid_i = resctrl_get_config_index(closid, CDP_CODE);
+}
+
+/*
  * We use cacheinfo to discover the size of the caches and their id. cacheinfo
  * populates this from a device_initcall(). mpam_resctrl_setup() must wait.
  */
@@ -200,9 +217,9 @@ static void mpam_resctrl_monitor_sync_abmc_vals(struct rdt_resource *l3)
 
 int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 {
-	u32 partid_i = RESCTRL_RESERVED_CLOSID, partid_d = RESCTRL_RESERVED_CLOSID;
 	struct mpam_resctrl_res *res = &mpam_resctrl_controls[RDT_RESOURCE_L3];
 	struct rdt_resource *l3 = &res->resctrl_res;
+	u32 partid_d, partid_i;
 	int cpu;
 
 	if (!IS_ENABLED(CONFIG_EXPERT) && enable) {
@@ -245,13 +262,11 @@ int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 	if (!cdp_enabled && mpam_resctrl_controls[RDT_RESOURCE_MBA].class)
 		mpam_resctrl_controls[RDT_RESOURCE_MBA].resctrl_res.alloc_capable = true;
 
-	if (enable) {
-		if (mpam_partid_max < 1)
-			return -EINVAL;
+	if (enable && mpam_partid_max < 1)
+		return -EINVAL;
 
-		partid_d = resctrl_get_config_index(RESCTRL_RESERVED_CLOSID, CDP_DATA);
-		partid_i = resctrl_get_config_index(RESCTRL_RESERVED_CLOSID, CDP_CODE);
-	}
+	mpam_resctrl_closid_to_partids(RESCTRL_RESERVED_CLOSID, &partid_d,
+				       &partid_i);
 
 	mpam_set_task_partid_pmg(current, partid_d, partid_i, 0, 0);
 	WRITE_ONCE(arm64_mpam_global_default, mpam_get_regval(current));
@@ -306,21 +321,13 @@ void resctrl_arch_sched_in(struct task_struct *tsk)
 
 void resctrl_arch_set_cpu_default_closid_rmid(int cpu, u32 closid, u32 rmid)
 {
+	u32 partid_d, partid_i;
+
 	WARN_ON_ONCE(closid > U16_MAX);
 	WARN_ON_ONCE(rmid > U8_MAX);
 
-	if (!cdp_enabled) {
-		mpam_set_cpu_defaults(cpu, closid, closid, rmid, rmid);
-	} else {
-		/*
-		 * When CDP is enabled, resctrl halves the closid range and we
-		 * use odd/even partid for one closid.
-		 */
-		u32 partid_d = resctrl_get_config_index(closid, CDP_DATA);
-		u32 partid_i = resctrl_get_config_index(closid, CDP_CODE);
-
-		mpam_set_cpu_defaults(cpu, partid_d, partid_i, rmid, rmid);
-	}
+	mpam_resctrl_closid_to_partids(closid, &partid_d, &partid_i);
+	mpam_set_cpu_defaults(cpu, partid_d, partid_i, rmid, rmid);
 }
 
 void resctrl_arch_sync_cpu_closid_rmid(void *info)
@@ -339,17 +346,13 @@ void resctrl_arch_sync_cpu_closid_rmid(void *info)
 
 void resctrl_arch_set_closid_rmid(struct task_struct *tsk, u32 closid, u32 rmid)
 {
+	u32 partid_d, partid_i;
+
 	WARN_ON_ONCE(closid > U16_MAX);
 	WARN_ON_ONCE(rmid > U8_MAX);
 
-	if (!cdp_enabled) {
-		mpam_set_task_partid_pmg(tsk, closid, closid, rmid, rmid);
-	} else {
-		u32 partid_d = resctrl_get_config_index(closid, CDP_DATA);
-		u32 partid_i = resctrl_get_config_index(closid, CDP_CODE);
-
-		mpam_set_task_partid_pmg(tsk, partid_d, partid_i, rmid, rmid);
-	}
+	mpam_resctrl_closid_to_partids(closid, &partid_d, &partid_i);
+	mpam_set_task_partid_pmg(tsk, partid_d, partid_i, rmid, rmid);
 }
 
 bool resctrl_arch_match_closid(struct task_struct *tsk, u32 closid)
