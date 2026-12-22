@@ -59,9 +59,24 @@ static struct vdso_abi_info vdso_info[] __ro_after_init = {
 static int vdso_mremap(const struct vm_special_mapping *sm,
 		struct vm_area_struct *new_vma)
 {
-	current->mm->context.vdso = (void *)new_vma->vm_start;
+	WRITE_ONCE(current->mm->context.vdso, (void *)new_vma->vm_start);
 
 	return 0;
+}
+
+static void vdso_close(const struct vm_special_mapping *sm,
+		       struct vm_area_struct *vma)
+{
+	struct mm_struct *mm = vma->vm_mm;
+
+	/*
+	 * close() is also called on the old VMA during mremap(), after
+	 * vdso_mremap() has already updated the pointer.
+	 */
+	if (vma->vm_start != (unsigned long)READ_ONCE(mm->context.vdso))
+		return;
+
+	WRITE_ONCE(mm->context.vdso, NULL);
 }
 
 static int __init __vdso_init(enum vdso_abi abi)
@@ -124,7 +139,7 @@ static int __setup_additional_pages(enum vdso_abi abi,
 		gp_flags = VM_ARM64_BTI;
 
 	vdso_base += VDSO_NR_PAGES * PAGE_SIZE;
-	mm->context.vdso = (void *)vdso_base;
+	WRITE_ONCE(mm->context.vdso, (void *)vdso_base);
 	ret = _install_special_mapping(mm, vdso_base, vdso_text_len,
 				       VM_READ|VM_EXEC|gp_flags|
 				       VM_MAYREAD|VM_MAYWRITE|VM_MAYEXEC|
@@ -136,7 +151,7 @@ static int __setup_additional_pages(enum vdso_abi abi,
 	return 0;
 
 up_fail:
-	mm->context.vdso = NULL;
+	WRITE_ONCE(mm->context.vdso, NULL);
 	return PTR_ERR(ret);
 }
 
@@ -156,9 +171,20 @@ static struct page *aarch32_sig_page __ro_after_init;
 static int aarch32_sigpage_mremap(const struct vm_special_mapping *sm,
 				  struct vm_area_struct *new_vma)
 {
-	current->mm->context.sigpage = (void *)new_vma->vm_start;
+	WRITE_ONCE(current->mm->context.sigpage, (void *)new_vma->vm_start);
 
 	return 0;
+}
+
+static void aarch32_sigpage_close(const struct vm_special_mapping *sm,
+				  struct vm_area_struct *vma)
+{
+	struct mm_struct *mm = vma->vm_mm;
+
+	if (vma->vm_start != (unsigned long)READ_ONCE(mm->context.sigpage))
+		return;
+
+	WRITE_ONCE(mm->context.sigpage, NULL);
 }
 
 static struct vm_special_mapping aarch32_vdso_maps[] = {
@@ -170,10 +196,12 @@ static struct vm_special_mapping aarch32_vdso_maps[] = {
 		.name	= "[sigpage]", /* ABI */
 		.pages	= &aarch32_sig_page,
 		.mremap	= aarch32_sigpage_mremap,
+		.close	= aarch32_sigpage_close,
 	},
 	[AA32_MAP_VDSO] = {
 		.name = "[vdso]",
 		.mremap = vdso_mremap,
+		.close = vdso_close,
 	},
 };
 
@@ -284,7 +312,7 @@ static int aarch32_sigreturn_setup(struct mm_struct *mm)
 	if (IS_ERR(ret))
 		goto out;
 
-	mm->context.sigpage = (void *)addr;
+	WRITE_ONCE(mm->context.sigpage, (void *)addr);
 
 out:
 	return PTR_ERR_OR_ZERO(ret);
@@ -319,6 +347,7 @@ out:
 static struct vm_special_mapping aarch64_vdso_map __ro_after_init = {
 	.name	= "[vdso]",
 	.mremap = vdso_mremap,
+	.close	= vdso_close,
 };
 
 static int __init vdso_init(void)
