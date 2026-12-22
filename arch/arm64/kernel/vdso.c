@@ -371,3 +371,22 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 
 	return ret;
 }
+
+bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs)
+{
+	unsigned long vdso;
+
+#ifdef CONFIG_COMPAT
+	if (is_compat_task()) {
+		unsigned long sigpage;
+
+		sigpage = (unsigned long)READ_ONCE(current->mm->context.sigpage);
+		return sigpage && regs->pc - sigpage < PAGE_SIZE;
+	}
+#endif
+	vdso = (unsigned long)READ_ONCE(current->mm->context.vdso);
+	if (!vdso)
+		return false;
+
+	return regs->pc == (unsigned long)VDSO_SYMBOL(vdso, sigreturn_landing_pad);
+}
