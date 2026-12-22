@@ -34,6 +34,17 @@
 })
 #endif
 
+/*
+ * Address to use when dereferencing a possibly tagged user pointer.
+ *
+ * Architectures whose uaccess primitives cannot handle tags in the address
+ * strip them, while architectures with hardware memory tagging must preserve
+ * the logical tag so that the access performs the tag check itself.
+ */
+#ifndef uaccess_addr
+#define uaccess_addr(addr) untagged_addr(addr)
+#endif
+
 #ifdef masked_user_access_begin
  #define can_do_masked_user_access() 1
 # ifndef masked_user_write_access_begin

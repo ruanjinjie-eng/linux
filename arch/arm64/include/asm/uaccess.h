@@ -153,6 +153,12 @@ static inline void uaccess_enable_privileged(void)
 }
 
 /*
+ * Preserve the MTE logical tag so that the load/store performs the tag
+ * check, unlike access_ok() which strips it for the range check.
+ */
+#define uaccess_addr(addr) (addr)
+
+/*
  * Sanitize a uaccess pointer such that it cannot reach any kernel address.
  *
  * Clearing bit 55 ensures the pointer cannot address any portion of the TTBR1

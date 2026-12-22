@@ -45,7 +45,7 @@ bool syscall_user_dispatch(struct pt_regs *regs)
 		return false;
 
 	if (likely(sd->selector)) {
-		if (unlikely(get_user(state, untagged_addr(sd->selector)))) {
+		if (unlikely(get_user(state, uaccess_addr(sd->selector)))) {
 			force_exit_sig(SIGSEGV);
 			return true;
 		}
