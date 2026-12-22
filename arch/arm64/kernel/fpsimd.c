@@ -1831,6 +1831,21 @@ void fpsimd_save_and_flush_current_state(void)
 }
 
 /*
+ * Like fpsimd_save_and_flush_current_state(), but drop the live registers
+ * instead of saving them, for callers that replace the saved state.
+ */
+void fpsimd_flush_current_state(void)
+{
+	if (!system_supports_fpsimd())
+		return;
+
+	get_cpu_fpsimd_context();
+	fpsimd_flush_cpu_state();
+	fpsimd_flush_task_state(current);
+	put_cpu_fpsimd_context();
+}
+
+/*
  * Save the FPSIMD state to memory and invalidate cpu view.
  * This function must be called with preemption disabled.
  */

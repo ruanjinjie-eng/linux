@@ -1020,8 +1020,6 @@ static int restore_sigframe(struct pt_regs *regs,
 	 */
 	forget_syscall(regs);
 
-	fpsimd_save_and_flush_current_state();
-
 	err |= !valid_user_regs(&regs->user_regs, current);
 	if (err == 0)
 		err = parse_user_sigframe(&user, sf);
@@ -1029,6 +1027,13 @@ static int restore_sigframe(struct pt_regs *regs,
 	if (err == 0 && system_supports_fpsimd()) {
 		if (!user.fpsimd)
 			return -EINVAL;
+
+		/*
+		 * The live registers hold the handler's state, which the
+		 * restore below replaces; drop it without saving so a
+		 * preemption cannot write it over the restored state.
+		 */
+		fpsimd_flush_current_state();
 
 		if (user.sve)
 			err = restore_sve_fpsimd_context(&user);

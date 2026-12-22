@@ -163,10 +163,10 @@ static int compat_restore_vfp_context(struct compat_vfp_sigframe __user *frame)
 		return -EFAULT;
 
 	/*
-	 * We don't need to touch the exception register, so
-	 * reload the hardware state.
+	 * The live registers hold the handler's state, which is replaced
+	 * right below; drop them without saving.
 	 */
-	fpsimd_save_and_flush_current_state();
+	fpsimd_flush_current_state();
 	current->thread.uw.fpsimd_state = fpsimd;
 
 	return 0;
