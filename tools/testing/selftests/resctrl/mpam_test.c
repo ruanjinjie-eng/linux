@@ -238,6 +238,18 @@ static void drain_limbo(void)
 		write_l3_schemata(NULL, ids, n, full);
 }
 
+static int set_cpu_online(int cpu, int on)
+{
+	char path[PATH_MAX], val[8];
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%d/online", cpu);
+	if (!path_exists(path))
+		return on ? 0 : -ENOENT;
+	snprintf(val, sizeof(val), "%d\n", on);
+	return write_text(path, val);
+}
+
 static char *read_dmesg(void)
 {
 	FILE *f = popen("dmesg 2>/dev/null", "r");
@@ -277,6 +289,71 @@ static bool dmesg_has(const char *needle)
 		free(buf);
 	}
 	return ret;
+}
+
+static const char *trace_base(void)
+{
+	static char base[PATH_MAX];
+	const char *cands[] = {
+		"/sys/kernel/tracing",
+		"/sys/kernel/debug/tracing",
+	};
+	int i;
+
+	if (base[0])
+		return base;
+	for (i = 0; i < (int)ARRAY_SIZE(cands); i++) {
+		char path[PATH_MAX];
+
+		snprintf(path, sizeof(path), "%s/events", cands[i]);
+		if (path_exists(path)) {
+			strcpy(base, cands[i]);
+			return base;
+		}
+	}
+	mkdir("/sys/kernel/tracing", 0755);
+	if (!mount("tracefs", "/sys/kernel/tracing", "tracefs", 0, NULL)) {
+		snprintf(base, sizeof(base), "/sys/kernel/tracing");
+		return base;
+	}
+	return NULL;
+}
+
+static int trace_write(const char *rel, const char *val)
+{
+	char path[PATH_MAX];
+
+	snprintf(path, sizeof(path), "%s/%s", trace_base(), rel);
+	return write_text(path, val);
+}
+
+static void trace_clear(void)
+{
+	char path[PATH_MAX];
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/trace", trace_base());
+	fd = open(path, O_WRONLY | O_TRUNC);
+	if (fd >= 0)
+		close(fd);
+}
+
+static int trace_count(const char *needle)
+{
+	char path[PATH_MAX], buf[65536];
+	int n, count = 0;
+	char *p;
+
+	snprintf(path, sizeof(path), "%s/trace", trace_base());
+	n = read_text(path, buf, sizeof(buf));
+	if (n <= 0)
+		return 0;
+	p = buf;
+	while ((p = strstr(p, needle))) {
+		count++;
+		p += strlen(needle);
+	}
+	return count;
 }
 
 static pid_t spawn_sleeper(void)
@@ -598,4 +675,140 @@ struct resctrl_test mpam_cdp_remount_test = {
 	.vendor_specific = ARCH_ARM,
 	.feature_check = cdp_remount_feature_check,
 	.run_test = cdp_remount_run_test,
+};
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * Stop the limbo handler while resctrl is unmounted. Without it the
+ * unmount teardown arms the handler and it runs after unmount.
+ *
+ * https://lore.kernel.org/all/20261210034738.4151622-1-ruanjinjie@huawei.com/
+ */
+static bool limbo_unmount_feature_check(const struct resctrl_test *test)
+{
+	unsigned int closids, rmids;
+	char path[PATH_MAX];
+
+	if (!test_resource_feature_check(test) ||
+	    !resource_info_file_exists("L3_MON", "num_rmids"))
+		return false;
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    resource_info_unsigned_get("L3_MON", "num_rmids", &rmids))
+		return false;
+	if (closids < 2)
+		return false;
+	if (!trace_base())
+		return false;
+	snprintf(path, sizeof(path),
+		 "%s/events/workqueue/workqueue_execute_start/enable",
+		 trace_base());
+	if (!path_exists(path))
+		return false;
+	return true;
+}
+
+static int limbo_unmount_run_test(const struct resctrl_test *test,
+				  const struct user_params *uparams)
+{
+	unsigned int closids, rmids;
+	bool two_rmids;
+	char path[PATH_MAX];
+	pid_t toggler;
+	int i, n, mounts, events;
+
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    resource_info_unsigned_get("L3_MON", "num_rmids", &rmids))
+		return -1;
+	two_rmids = rmids > closids;
+
+	trace_write("events/workqueue/workqueue_execute_start/enable", "1");
+	if (path_exists("/sys/kernel/tracing/events/resctrl/mon_llc_occupancy_limbo/enable"))
+		trace_write("events/resctrl/mon_llc_occupancy_limbo/enable", "1");
+
+	drain_limbo();
+
+	/* Put every allocatable RMID in limbo. */
+	for (i = 1; i < (int)closids; i++) {
+		snprintf(path, sizeof(path), "%s/g%d", RESCTRL_PATH, i);
+		if (try_mkdir(path))
+			break;
+		if (two_rmids) {
+			snprintf(path, sizeof(path), "%s/g%d/mon_groups/m%d",
+				 RESCTRL_PATH, i, i);
+			try_mkdir(path);
+		}
+	}
+	if (two_rmids)
+		try_mkdir(RESCTRL_PATH "/mon_groups/m0");
+
+	umount_resctrlfs();
+	trace_clear();
+	sleep(3);
+	n = trace_count("cqm_handle_limbo");
+	ksft_print_msg("limbo handler executions after umount: %d\n", n);
+	if (n != 0)
+		return -1;
+
+	/* Mount/unmount churn while CPU 1 is toggled. */
+	toggler = fork();
+	if (toggler == 0) {
+		int k;
+
+		for (k = 0; k < 12; k++) {
+			set_cpu_online(1, 0);
+			set_cpu_online(1, 1);
+		}
+		_exit(0);
+	}
+	mounts = 0;
+	for (i = 0; i < 8; i++) {
+		if (!mount("resctrl", RESCTRL_PATH, "resctrl", 0, NULL)) {
+			mounts++;
+			umount(RESCTRL_PATH);
+		}
+	}
+	waitpid(toggler, NULL, 0);
+	set_cpu_online(1, 1);
+	ksft_print_msg("churn mounts: %d/8\n", mounts);
+	if (mounts != 8)
+		return -1;
+
+	if (mount("resctrl", RESCTRL_PATH, "resctrl", 0, NULL))
+		return -1;
+	for (i = 0; i < 4; i++) {
+		set_cpu_online(1, 0);
+		sleep(1);
+		set_cpu_online(1, 1);
+	}
+
+	if (two_rmids) {
+		set_l3_min_share(NULL);
+		set_threshold_limit();
+		for (i = 0; i < 15; i++) {
+			if (!try_mkdir(RESCTRL_PATH "/mon_groups/m1"))
+				break;
+			sleep(1);
+		}
+		if (i == 15) {
+			ksft_print_msg("monitor group still blocked after the race\n");
+			return -1;
+		}
+		events = trace_count("mon_llc_occupancy_limbo");
+		ksft_print_msg("limbo trace events: %d\n", events);
+		if (path_exists("/sys/kernel/tracing/events/resctrl/"
+				"mon_llc_occupancy_limbo/enable") &&
+		    events == 0)
+			return -1;
+	}
+	return 0;
+}
+
+struct resctrl_test mpam_limbo_unmount_test = {
+	.name = "MPAM_LIMBO_UNMOUNT",
+	.group = "MPAM",
+	.resource = "L3",
+	.vendor_specific = ARCH_ARM,
+	.feature_check = limbo_unmount_feature_check,
+	.run_test = limbo_unmount_run_test,
 };
