@@ -238,6 +238,47 @@ static void drain_limbo(void)
 		write_l3_schemata(NULL, ids, n, full);
 }
 
+static char *read_dmesg(void)
+{
+	FILE *f = popen("dmesg 2>/dev/null", "r");
+	char *buf;
+	size_t cap = 65536, len = 0, n;
+
+	if (!f)
+		return NULL;
+	buf = malloc(cap);
+	if (!buf) {
+		pclose(f);
+		return NULL;
+	}
+	while ((n = fread(buf + len, 1, cap - len - 1, f)) > 0) {
+		len += n;
+		if (cap - len < 4096) {
+			char *tmp = realloc(buf, cap * 2);
+
+			if (!tmp)
+				break;
+			buf = tmp;
+			cap *= 2;
+		}
+	}
+	buf[len] = '\0';
+	pclose(f);
+	return buf;
+}
+
+static bool dmesg_has(const char *needle)
+{
+	char *buf = read_dmesg();
+	bool ret = false;
+
+	if (buf) {
+		ret = strstr(buf, needle) != NULL;
+		free(buf);
+	}
+	return ret;
+}
+
 static pid_t spawn_sleeper(void)
 {
 	pid_t pid = fork();
@@ -469,4 +510,92 @@ struct resctrl_test mpam_mon_group_move_test = {
 	.vendor_specific = ARCH_ARM,
 	.feature_check = mon_group_move_feature_check,
 	.run_test = mon_group_move_run_test,
+};
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * Recreate the dirty RMIDs when the CDP state changes. Without it the
+ * limbo handler reads RMIDs through the new CLOSID mapping, which can
+ * address PARTIDs past the end of the MPAM MSC and disable MPAM.
+ *
+ * https://lore.kernel.org/all/20261210034738.4151622-1-ruanjinjie@huawei.com/
+ */
+static bool cdp_remount_feature_check(const struct resctrl_test *test)
+{
+	unsigned int closids;
+	int rc;
+
+	if (!test_resource_feature_check(test) ||
+	    !resource_info_file_exists("L3_MON", "num_rmids"))
+		return false;
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    closids < 4)
+		return false;
+
+	umount_resctrlfs();
+	rc = mount("resctrl", RESCTRL_PATH, "resctrl", 0, "cdp");
+	if (!rc) {
+		umount(RESCTRL_PATH);
+		mount_resctrlfs();
+		return true;
+	}
+	mount_resctrlfs();
+	return false;
+}
+
+static int cdp_remount_run_test(const struct resctrl_test *test,
+				const struct user_params *uparams)
+{
+	unsigned int closids, rmids;
+	char path[PATH_MAX];
+	int i;
+
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    resource_info_unsigned_get("L3_MON", "num_rmids", &rmids))
+		return -1;
+	if (closids < 4)
+		return -1;
+
+	drain_limbo();
+
+	/* Free every CLOSID's RMID into limbo with CDP off. */
+	for (i = 1; i < (int)closids; i++) {
+		snprintf(path, sizeof(path), "%s/cdp%d", RESCTRL_PATH, i);
+		if (try_mkdir(path))
+			break;
+	}
+	for (i = 1; i < (int)closids; i++) {
+		snprintf(path, sizeof(path), "%s/cdp%d", RESCTRL_PATH, i);
+		try_rmdir(path);
+	}
+
+	umount_resctrlfs();
+	if (mount("resctrl", RESCTRL_PATH, "resctrl", 0, "cdp")) {
+		ksft_print_msg("CDP mount failed: %s\n", strerror(errno));
+		mount_resctrlfs();
+		return -1;
+	}
+
+	/* Let the limbo handler run with CDP enabled. */
+	sleep(5);
+	if (dmesg_has("error irq from msc") || dmesg_has("MPAM disabled")) {
+		ksft_print_msg("CDP state change triggered an MPAM error\n");
+		return -1;
+	}
+	if (!path_exists(RESCTRL_PATH "/info/L3DATA") ||
+	    !path_exists(RESCTRL_PATH "/info/L3CODE")) {
+		ksft_print_msg("CDP resource info missing after mount\n");
+		return -1;
+	}
+	return 0;
+}
+
+struct resctrl_test mpam_cdp_remount_test = {
+	.name = "MPAM_CDP_REMOUNT",
+	.group = "MPAM",
+	.resource = "L3",
+	.vendor_specific = ARCH_ARM,
+	.feature_check = cdp_remount_feature_check,
+	.run_test = cdp_remount_run_test,
 };
