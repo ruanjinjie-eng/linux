@@ -382,9 +382,54 @@ static void test_mpam_reset_msc_bitmap(struct kunit *test)
 	mutex_unlock(&fake_msc.part_sel_lock);
 }
 
+static void test_mpam_enable_merge_features_rwbw(struct kunit *test)
+{
+	reset_fake_hierarchy();
+	mutex_lock(&mpam_list_lock);
+
+	/* One vMSC with two RIS, both supporting RWBW */
+	fake_comp1.class = &fake_class;
+	list_add(&fake_comp1.class_list, &fake_class.components);
+	fake_vmsc1.comp = &fake_comp1;
+	list_add(&fake_vmsc1.comp_list, &fake_comp1.vmsc);
+	fake_ris1.vmsc = &fake_vmsc1;
+	list_add(&fake_ris1.vmsc_list, &fake_vmsc1.ris);
+	fake_ris2.vmsc = &fake_vmsc1;
+	list_add(&fake_ris2.vmsc_list, &fake_vmsc1.ris);
+
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris1.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris2.props);
+
+	mpam_enable_merge_features(&fake_classes_list);
+
+	KUNIT_EXPECT_TRUE(test, mpam_has_feature(mpam_feat_msmon_mbwu_rwbw,
+						 &fake_class.props));
+
+	/* One RIS in the vMSC lacks RWBW */
+	reset_fake_hierarchy();
+	fake_comp1.class = &fake_class;
+	list_add(&fake_comp1.class_list, &fake_class.components);
+	fake_vmsc1.comp = &fake_comp1;
+	list_add(&fake_vmsc1.comp_list, &fake_comp1.vmsc);
+	fake_ris1.vmsc = &fake_vmsc1;
+	list_add(&fake_ris1.vmsc_list, &fake_vmsc1.ris);
+	fake_ris2.vmsc = &fake_vmsc1;
+	list_add(&fake_ris2.vmsc_list, &fake_vmsc1.ris);
+
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris2.props);
+
+	mpam_enable_merge_features(&fake_classes_list);
+
+	KUNIT_EXPECT_FALSE(test, mpam_has_feature(mpam_feat_msmon_mbwu_rwbw,
+						  &fake_class.props));
+
+	mutex_unlock(&mpam_list_lock);
+}
+
 static struct kunit_case mpam_devices_test_cases[] = {
 	KUNIT_CASE(test_mpam_reset_msc_bitmap),
 	KUNIT_CASE(test_mpam_enable_merge_features),
+	KUNIT_CASE(test_mpam_enable_merge_features_rwbw),
 	KUNIT_CASE(test__props_mismatch),
 	{}
 };
