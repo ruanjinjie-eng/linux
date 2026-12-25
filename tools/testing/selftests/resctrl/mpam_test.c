@@ -66,6 +66,13 @@ static int try_rmdir(const char *path)
 	return errno;
 }
 
+static bool path_exists(const char *path)
+{
+	struct stat st;
+
+	return stat(path, &st) == 0;
+}
+
 static void read_last_cmd(char *buf, size_t size)
 {
 	int n;
@@ -231,6 +238,26 @@ static void drain_limbo(void)
 		write_l3_schemata(NULL, ids, n, full);
 }
 
+static pid_t spawn_sleeper(void)
+{
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	return pid;
+}
+
+static void kill_child(pid_t pid)
+{
+	if (pid > 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+	}
+}
+
 /* ---------------------------------------------------------------------- */
 
 /*
@@ -335,4 +362,111 @@ struct resctrl_test mpam_rmid_shortage_test = {
 	.vendor_specific = ARCH_ARM,
 	.feature_check = rmid_shortage_feature_check,
 	.run_test = rmid_shortage_run_test,
+};
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * Disallow monitor group move when the RMID index changes.
+ *
+ * https://lore.kernel.org/all/20261217080816.1253135-3-ruanjinjie@huawei.com/
+ */
+static bool mon_group_move_feature_check(const struct resctrl_test *test)
+{
+	return test_resource_feature_check(test) &&
+	       resource_info_file_exists("L3_MON", "num_rmids");
+}
+
+static int mon_group_move_run_test(const struct resctrl_test *test,
+				   const struct user_params *uparams)
+{
+	char path[512], src[256], dst[256], buf[512];
+	char last[512];
+	pid_t pid;
+	int rc;
+
+	drain_limbo();
+
+	if (try_mkdir(RESCTRL_PATH "/g1") || try_mkdir(RESCTRL_PATH "/g2"))
+		return -1;
+	if (try_mkdir(RESCTRL_PATH "/g1/mon_groups/m"))
+		return -1;
+
+	pid = spawn_sleeper();
+	if (pid <= 0)
+		return -1;
+	snprintf(buf, sizeof(buf), "%d\n", pid);
+	if (write_text(RESCTRL_PATH "/g1/tasks", buf) ||
+	    write_text(RESCTRL_PATH "/g1/mon_groups/m/tasks", buf)) {
+		kill_child(pid);
+		return -1;
+	}
+
+	snprintf(src, sizeof(src), "%s/g1/mon_groups/m", RESCTRL_PATH);
+	snprintf(dst, sizeof(dst), "%s/g1/mon_groups/m2", RESCTRL_PATH);
+	if (rename(src, dst)) {
+		ksft_print_msg("rename within the same parent failed: %s\n",
+			       strerror(errno));
+		kill_child(pid);
+		return -1;
+	}
+
+	snprintf(src, sizeof(src), "%s/g1/mon_groups/m2", RESCTRL_PATH);
+	snprintf(dst, sizeof(dst), "%s/g2/mon_groups/m2", RESCTRL_PATH);
+	rc = rename(src, dst);
+	if (rc) {
+		int err = errno;
+
+		read_last_cmd(last, sizeof(last));
+		ksft_print_msg("move rejected with errno=%d last='%s'\n",
+			       err, last);
+		if (err != EOPNOTSUPP) {
+			kill_child(pid);
+			return -1;
+		}
+		if (!path_exists(src)) {
+			kill_child(pid);
+			return -1;
+		}
+		{
+			char pidstr[32];
+
+			snprintf(pidstr, sizeof(pidstr), "%d", pid);
+			snprintf(path, sizeof(path), "%s/tasks", src);
+			if (read_text(path, buf, sizeof(buf)) < 0 ||
+			    !strstr(buf, pidstr)) {
+				ksft_print_msg("task not left in source group\n");
+				kill_child(pid);
+				return -1;
+			}
+		}
+	} else {
+		/* A move that succeeds must take the task with it. */
+		char pidstr[32], *data;
+
+		snprintf(pidstr, sizeof(pidstr), "%d", pid);
+		snprintf(path, sizeof(path), "%s/tasks", dst);
+		data = malloc(4096);
+		if (data) {
+			if (read_text(path, data, 4096) < 0 ||
+			    !strstr(data, pidstr)) {
+				ksft_print_msg("move succeeded but task did not follow\n");
+				free(data);
+				kill_child(pid);
+				return -1;
+			}
+			free(data);
+		}
+	}
+	kill_child(pid);
+	return 0;
+}
+
+struct resctrl_test mpam_mon_group_move_test = {
+	.name = "MPAM_MON_GROUP_MOVE",
+	.group = "MPAM",
+	.resource = "L3",
+	.vendor_specific = ARCH_ARM,
+	.feature_check = mon_group_move_feature_check,
+	.run_test = mon_group_move_run_test,
 };

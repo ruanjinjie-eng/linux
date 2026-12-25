@@ -22,6 +22,7 @@ static struct resctrl_test *resctrl_tests[] = {
 	&l3_noncont_cat_test,
 	&l2_noncont_cat_test,
 	&mpam_rmid_shortage_test,
+	&mpam_mon_group_move_test,
 };
 
 static bool detect_aarch64(void)
