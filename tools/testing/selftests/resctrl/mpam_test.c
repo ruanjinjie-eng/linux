@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * MPAM resctrl regression tests.
+ *
+ * Each test covers one bug fix in the resctrl MPAM support. The fixing
+ * commit or patch series is noted above each test.
+ */
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include "resctrl.h"
+
+#define MPAM_TEST_TIMEOUT	30
+
+static int read_text(const char *path, char *buf, size_t size)
+{
+	int fd, n;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -errno;
+	n = read(fd, buf, size - 1);
+	if (n < 0) {
+		int err = errno;
+
+		close(fd);
+		return -err;
+	}
+	buf[n] = '\0';
+	close(fd);
+	return n;
+}
+
+static int write_text(const char *path, const char *text)
+{
+	int fd, ret = 0;
+	size_t len = strlen(text);
+	ssize_t n;
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -errno;
+	n = write(fd, text, len);
+	if (n < 0)
+		ret = -errno;
+	else if ((size_t)n != len)
+		ret = -EIO;
+	close(fd);
+	return ret;
+}
+
+static int try_mkdir(const char *path)
+{
+	if (!mkdir(path, 0755))
+		return 0;
+	return errno;
+}
+
+static int try_rmdir(const char *path)
+{
+	if (!rmdir(path))
+		return 0;
+	return errno;
+}
+
+static void read_last_cmd(char *buf, size_t size)
+{
+	int n;
+
+	n = read_text(RESCTRL_PATH "/info/last_cmd_status", buf, size);
+	if (n < 0) {
+		buf[0] = '\0';
+		return;
+	}
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+		buf[--n] = '\0';
+}
+
+static int get_schema_domains(const char *schema, unsigned long *ids, int max)
+{
+	char buf[4096], *line, *save;
+	int count = 0, len = strlen(schema);
+
+	if (read_text(RESCTRL_PATH "/schemata", buf, sizeof(buf)) < 0)
+		return -1;
+
+	line = strtok_r(buf, "\n", &save);
+	while (line) {
+		char *p = line;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!strncmp(p, schema, len) && p[len] == ':') {
+			p += len + 1;
+			while (*p && count < max) {
+				char *sep;
+
+				ids[count++] = strtoul(p, &sep, 10);
+				if (*sep != '=')
+					break;
+				p = strchr(sep, ';');
+				if (!p)
+					break;
+				p++;
+			}
+			break;
+		}
+		line = strtok_r(NULL, "\n", &save);
+	}
+	return count;
+}
+
+static int write_l3_schemata(const char *group, unsigned long *ids, int n,
+			     unsigned long mask)
+{
+	char buf[1024], path[PATH_MAX];
+	int i, len = 0;
+
+	len = snprintf(buf, sizeof(buf), "L3:");
+	for (i = 0; i < n; i++)
+		len += snprintf(buf + len, sizeof(buf) - len, "%s%lu=%lx",
+				i ? ";" : "", ids[i], mask);
+	snprintf(buf + len, sizeof(buf) - len, "\n");
+
+	if (group && *group)
+		snprintf(path, sizeof(path), "%s/%s/schemata",
+			 RESCTRL_PATH, group);
+	else
+		snprintf(path, sizeof(path), "%s/schemata", RESCTRL_PATH);
+
+	return write_text(path, buf);
+}
+
+static void set_threshold(unsigned long val)
+{
+	char path[PATH_MAX], buf[32];
+
+	snprintf(path, sizeof(path), "%s/info/L3_MON/max_threshold_occupancy",
+		 RESCTRL_PATH);
+	snprintf(buf, sizeof(buf), "%lu\n", val);
+	write_text(path, buf);
+}
+
+static void set_threshold_limit(void)
+{
+	unsigned long size;
+
+	if (get_cache_size(0, "L3", &size))
+		return;
+
+	while (size) {
+		char path[PATH_MAX], buf[32];
+
+		snprintf(path, sizeof(path),
+			 "%s/info/L3_MON/max_threshold_occupancy",
+			 RESCTRL_PATH);
+		snprintf(buf, sizeof(buf), "%lu\n", size);
+		if (!write_text(path, buf))
+			return;
+		size /= 2;
+	}
+}
+
+/* Give a group the smallest cache share so its RMIDs drain from limbo. */
+static void set_l3_min_share(const char *group)
+{
+	unsigned long ids[16];
+	unsigned int min_bits = 1;
+	int nd;
+
+	if (!resource_info_unsigned_get("L3", "min_cbm_bits", &min_bits) &&
+	    (min_bits < 1 || min_bits > 16))
+		min_bits = 1;
+	nd = get_schema_domains("L3", ids, ARRAY_SIZE(ids));
+	if (nd > 0)
+		write_l3_schemata(group, ids, nd, (1UL << min_bits) - 1);
+}
+
+/*
+ * Put every RMID in limbo with a small cache share and wait for the limbo
+ * handler to release them, so each test starts with a clean free list even
+ * when an earlier test left RMIDs in limbo.
+ */
+static void drain_limbo(void)
+{
+	unsigned long ids[16], min_bits = 1, full = 0;
+	unsigned int tmp;
+	char path[128];
+	unsigned int closids = 0;
+	int n, i, created = 0;
+
+	if (resource_info_unsigned_get("L3", "num_closids", &closids))
+		return;
+	if (!resource_info_unsigned_get("L3", "min_cbm_bits", &tmp) &&
+	    tmp >= 1 && tmp <= 16)
+		min_bits = tmp;
+	get_full_cbm("L3", &full);
+
+	set_threshold_limit();
+	n = get_schema_domains("L3", ids, ARRAY_SIZE(ids));
+	if (n <= 0)
+		return;
+	write_l3_schemata(NULL, ids, n, (1UL << min_bits) - 1);
+
+	for (i = 1; i < (int)closids; i++) {
+		char grp[32], mon[160];
+
+		snprintf(grp, sizeof(grp), "lbr%d", i);
+		snprintf(path, sizeof(path), "%s/%s", RESCTRL_PATH, grp);
+		if (try_mkdir(path))
+			break;
+		write_l3_schemata(grp, ids, n, (1UL << min_bits) - 1);
+		snprintf(mon, sizeof(mon), "%s/mon_groups/x", path);
+		try_mkdir(mon);
+		created++;
+	}
+	for (i = 1; i <= created; i++) {
+		char grp[64], mon[96];
+
+		snprintf(grp, sizeof(grp), "%s/lbr%d", RESCTRL_PATH, i);
+		snprintf(mon, sizeof(mon), "%s/mon_groups/x", grp);
+		try_rmdir(mon);
+		try_rmdir(grp);
+	}
+
+	sleep(2);
+	if (full)
+		write_l3_schemata(NULL, ids, n, full);
+}
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * Report a temporary RMID shortage per CLOSID.
+ *
+ * https://lore.kernel.org/all/20261210034738.4151622-1-ruanjinjie@huawei.com/
+ */
+static bool rmid_shortage_feature_check(const struct resctrl_test *test)
+{
+	unsigned int closids, rmids;
+
+	if (!test_resource_feature_check(test) ||
+	    !resource_info_file_exists("L3_MON", "num_rmids"))
+		return false;
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    resource_info_unsigned_get("L3_MON", "num_rmids", &rmids))
+		return false;
+	return closids > 0 && rmids > closids;
+}
+
+static int rmid_shortage_run_test(const struct resctrl_test *test,
+				  const struct user_params *uparams)
+{
+	unsigned int closids, rmids, pmg;
+	char path[PATH_MAX], last[512];
+	int i, created = 0, rc;
+
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    resource_info_unsigned_get("L3_MON", "num_rmids", &rmids))
+		return -1;
+	pmg = rmids / closids;
+	if (pmg < 2)
+		return -1;
+
+	drain_limbo();
+	set_threshold(0);
+
+	snprintf(path, sizeof(path), "%s/rst", RESCTRL_PATH);
+	if (try_mkdir(path))
+		return -1;
+
+	for (i = 0; i < (int)pmg + 4; i++) {
+		snprintf(path, sizeof(path), "%s/rst/mon_groups/m%d",
+			 RESCTRL_PATH, i);
+		rc = try_mkdir(path);
+		if (rc)
+			break;
+		created++;
+	}
+	read_last_cmd(last, sizeof(last));
+	ksft_print_msg("allocated %d monitor groups (pmg=%u), errno=%d, last='%s'\n",
+		       created, pmg, rc, last);
+	if (created != (int)pmg - 1 || rc != ENOSPC)
+		return -1;
+
+	for (i = 0; i < created; i++) {
+		snprintf(path, sizeof(path), "%s/rst/mon_groups/m%d",
+			 RESCTRL_PATH, i);
+		try_rmdir(path);
+	}
+
+	/* The CLOSID has RMIDs in limbo, the free list still has others. */
+	snprintf(path, sizeof(path), "%s/rst/mon_groups/after", RESCTRL_PATH);
+	rc = try_mkdir(path);
+	if (rc != EBUSY) {
+		ksft_print_msg("expected EBUSY for temporary shortage, got %d\n",
+			       rc);
+		return -1;
+	}
+
+	/* Another CLOSID is unaffected. */
+	snprintf(path, sizeof(path), "%s/rst2", RESCTRL_PATH);
+	if (try_mkdir(path))
+		return -1;
+	snprintf(path, sizeof(path), "%s/rst2/mon_groups/m", RESCTRL_PATH);
+	if (try_mkdir(path))
+		return -1;
+
+	/* Lower the CLOSID's cache share and raise the threshold to drain. */
+	set_l3_min_share("rst");
+	set_threshold_limit();
+	for (i = 0; i < MPAM_TEST_TIMEOUT; i++) {
+		snprintf(path, sizeof(path), "%s/rst/mon_groups/late",
+			 RESCTRL_PATH);
+		rc = try_mkdir(path);
+		if (!rc)
+			break;
+		sleep(1);
+	}
+	if (rc) {
+		ksft_print_msg("allocation did not succeed after limbo drained (rc=%d)\n",
+			       rc);
+		return -1;
+	}
+	return 0;
+}
+
+struct resctrl_test mpam_rmid_shortage_test = {
+	.name = "MPAM_RMID_SHORTAGE",
+	.group = "MPAM",
+	.resource = "L3",
+	.vendor_specific = ARCH_ARM,
+	.feature_check = rmid_shortage_feature_check,
+	.run_test = rmid_shortage_run_test,
+};

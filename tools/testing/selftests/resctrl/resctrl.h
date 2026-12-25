@@ -246,4 +246,6 @@ extern struct resctrl_test l3_cat_test;
 extern struct resctrl_test l3_noncont_cat_test;
 extern struct resctrl_test l2_noncont_cat_test;
 
+extern struct resctrl_test mpam_rmid_shortage_test;
+
 #endif /* RESCTRL_H */
