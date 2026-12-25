@@ -238,6 +238,80 @@ static void drain_limbo(void)
 		write_l3_schemata(NULL, ids, n, full);
 }
 
+static int count_mon_domains(unsigned long *ids, int max)
+{
+	DIR *dir;
+	struct dirent *de;
+	int n = 0;
+
+	dir = opendir(RESCTRL_PATH "/mon_data");
+	if (!dir)
+		return -1;
+	while ((de = readdir(dir))) {
+		if (strncmp(de->d_name, "mon_L3_", 7))
+			continue;
+		if (n < max)
+			ids[n] = strtoul(de->d_name + 7, NULL, 10);
+		n++;
+	}
+	closedir(dir);
+	return n;
+}
+
+static int parse_cpulist(const char *text, int *cpus, int max)
+{
+	const char *p = text;
+	int n = 0;
+
+	while (*p && n < max) {
+		char *end;
+		long a = strtol(p, &end, 10);
+
+		if (end == p)
+			break;
+		p = end;
+		if (*p == '-') {
+			long b;
+
+			p++;
+			b = strtol(p, &end, 10);
+			if (end == p)
+				break;
+			p = end;
+			for (; a <= b && n < max; a++)
+				cpus[n++] = a;
+		} else {
+			cpus[n++] = a;
+		}
+		if (*p == ',')
+			p++;
+	}
+	return n;
+}
+
+static int l3_domain_cpus(int cpu, int *cpus, int max)
+{
+	char path[PATH_MAX], buf[256];
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list",
+		 cpu);
+	if (read_text(path, buf, sizeof(buf)) < 0)
+		return -1;
+	return parse_cpulist(buf, cpus, max);
+}
+
+static int cache_id(int cpu)
+{
+	char path[PATH_MAX], buf[64];
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%d/cache/index3/id", cpu);
+	if (read_text(path, buf, sizeof(buf)) < 0)
+		return -1;
+	return atoi(buf);
+}
+
 static int set_cpu_online(int cpu, int on)
 {
 	char path[PATH_MAX], val[8];
@@ -248,6 +322,14 @@ static int set_cpu_online(int cpu, int on)
 		return on ? 0 : -ENOENT;
 	snprintf(val, sizeof(val), "%d\n", on);
 	return write_text(path, val);
+}
+
+static void online_cpus(int *cpus, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		set_cpu_online(cpus[i], 1);
 }
 
 static char *read_dmesg(void)
@@ -856,4 +938,231 @@ struct resctrl_test mpam_domain_status_test = {
 	.vendor_specific = ARCH_ARM,
 	.feature_check = domain_status_feature_check,
 	.run_test = domain_status_run_test,
+};
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * Do not allocate a monitor context when releasing limbo RMIDs.
+ *
+ * When a monitor domain goes offline its busy RMIDs are released without
+ * an occupancy check. __check_limbo() allocated the monitor context
+ * before scanning the busy bitmap even on this path; when that allocation
+ * failed, the bitmap was destroyed with the busy bits still set and the
+ * RMID never returned to the free list.
+ *
+ * Fail the monitor context kmalloc with the cpuhp thread's fail-nth
+ * counter while taking the monitor domains offline. Without the fix the
+ * RMID stays in limbo; with the fix the release path does not allocate
+ * and the RMID is freed.
+ *
+ * https://lore.kernel.org/all/20261210034738.4151622-1-ruanjinjie@huawei.com/
+ */
+static bool rmid_offline_feature_check(const struct resctrl_test *test)
+{
+	unsigned int closids, rmids;
+	unsigned long ids[16];
+
+	if (!test_resource_feature_check(test) ||
+	    !resource_info_file_exists("L3_MON", "num_rmids"))
+		return false;
+	if (resource_info_unsigned_get("L3", "num_closids", &closids) ||
+	    resource_info_unsigned_get("L3_MON", "num_rmids", &rmids))
+		return false;
+	if (closids < 1 || rmids <= closids)
+		return false;
+	if (count_mon_domains(ids, ARRAY_SIZE(ids)) < 2)
+		return false;
+	return path_exists("/sys/kernel/debug/failslab/probability") &&
+	       path_exists("/proc/self/fail-nth");
+}
+
+static int collect_l3_cpu_domains(int doms[][128], int *counts, int *ndoms,
+				  int maxdoms)
+{
+	int seen_ids[16], nseen = 0, nd = 0;
+	int cpu;
+
+	for (cpu = 0; cpu < 1024 && nd < maxdoms; cpu++) {
+		char path[64];
+		int id, i, n, cpus[128];
+
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", cpu);
+		if (!path_exists(path))
+			break;
+		id = cache_id(cpu);
+		if (id < 0)
+			continue;
+		for (i = 0; i < nseen; i++)
+			if (seen_ids[i] == id)
+				break;
+		if (i < nseen)
+			continue;
+		if (nseen < (int)ARRAY_SIZE(seen_ids))
+			seen_ids[nseen++] = id;
+		n = l3_domain_cpus(cpu, cpus, 128);
+		if (n <= 0)
+			continue;
+		memcpy(doms[nd], cpus, n * sizeof(int));
+		counts[nd] = n;
+		nd++;
+	}
+	*ndoms = nd;
+	return nd;
+}
+
+static bool offline_domain_cpus(int *cpus, int n)
+{
+	int i, offlined = 0;
+
+	for (i = 0; i < n; i++) {
+		if (set_cpu_online(cpus[i], 0)) {
+			while (offlined > 0)
+				set_cpu_online(cpus[--offlined], 1);
+			return false;
+		}
+		offlined++;
+	}
+	return true;
+}
+
+static int find_cpuhp_thread(int cpu)
+{
+	DIR *dir;
+	struct dirent *de;
+	char name[32];
+
+	snprintf(name, sizeof(name), "cpuhp/%d", cpu);
+	dir = opendir("/proc");
+	if (!dir)
+		return -1;
+	while ((de = readdir(dir))) {
+		char path[64], comm[32];
+		int pid = atoi(de->d_name);
+
+		if (pid <= 0)
+			continue;
+		snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+		if (read_text(path, comm, sizeof(comm)) < 0)
+			continue;
+		if (!strncmp(comm, name, strlen(name))) {
+			closedir(dir);
+			return pid;
+		}
+	}
+	closedir(dir);
+	return -1;
+}
+
+static int rmid_offline_run_test(const struct resctrl_test *test,
+				 const struct user_params *uparams)
+{
+	int doms[16][128], counts[16], ndoms = 0;
+	char buf[32], rb[32], path_f[PATH_MAX];
+	pid_t pid = -1;
+	int target_cpu, target_pid;
+	int n, d, rc;
+	bool any_offline = false;
+	int result = -1;
+
+	drain_limbo();
+	set_threshold(0);
+	if (try_mkdir(RESCTRL_PATH "/ofl") ||
+	    try_mkdir(RESCTRL_PATH "/ofl/mon_groups/m"))
+		return -1;
+
+	/* Give the monitor some cache occupancy so the RMID stays in limbo. */
+	pid = spawn_sleeper();
+	if (pid > 0) {
+		snprintf(buf, sizeof(buf), "%d\n", (int)pid);
+		write_text(RESCTRL_PATH "/ofl/tasks", buf);
+		write_text(RESCTRL_PATH "/ofl/mon_groups/m/tasks", buf);
+	}
+	sleep(1);
+	if (try_rmdir(RESCTRL_PATH "/ofl/mon_groups/m"))
+		goto out;
+
+	collect_l3_cpu_domains(doms, counts, &ndoms, ARRAY_SIZE(counts));
+	if (ndoms < 2)
+		goto out;
+
+	/*
+	 * The last CPU in a domain runs resctrl_offline_mon_domain() in its
+	 * cpuhp/<cpu> thread. Fail the Nth allocation only in that thread so
+	 * our own syscalls are not disturbed. Stop once an offline cycle makes
+	 * no allocation (fail-nth stays set), so every allocation was tried.
+	 */
+	target_cpu = doms[0][counts[0] - 1];
+	target_pid = find_cpuhp_thread(target_cpu);
+	if (target_pid < 0) {
+		ksft_print_msg("cpuhp/%d thread not found\n", target_cpu);
+		goto out;
+	}
+	snprintf(path_f, sizeof(path_f), "/proc/%d/fail-nth", target_pid);
+
+	/* failslab ignores GFP_DIRECT_RECLAIM by default; kmalloc uses it. */
+	write_text("/sys/kernel/debug/failslab/ignore-gfp-wait", "N\n");
+	write_text("/sys/kernel/debug/failslab/probability", "0\n");
+	write_text("/sys/kernel/debug/failslab/verbose", "0\n");
+
+	for (n = 1; n <= 512; n++) {
+		bool offline_ok = true;
+		bool fault_consumed = true;
+
+		for (d = 0; d < ndoms; d++) {
+			if (d == 0) {
+				snprintf(buf, sizeof(buf), "%d\n", n);
+				write_text(path_f, buf);
+			}
+
+			if (!offline_domain_cpus(doms[d], counts[d])) {
+				write_text(path_f, "0\n");
+				online_cpus(doms[d], counts[d]);
+				offline_ok = false;
+				break;
+			}
+			if (d == 0) {
+				rb[0] = 0;
+				read_text(path_f, rb, sizeof(rb));
+				if (strtoul(rb, NULL, 10))
+					fault_consumed = false;
+			}
+			write_text(path_f, "0\n");
+			online_cpus(doms[d], counts[d]);
+			usleep(20 * 1000);
+		}
+
+		rc = try_mkdir(RESCTRL_PATH "/ofl/mon_groups/after");
+		if (!rc) {
+			try_rmdir(RESCTRL_PATH "/ofl/mon_groups/after");
+			if (offline_ok)
+				any_offline = true;
+			if (!fault_consumed)
+				break;
+			continue;
+		}
+		if (offline_ok) {
+			ksft_print_msg("RMID stayed in limbo after domain offline "
+				       "(fail-nth=%d rc=%d)\n", n, rc);
+			goto out;
+		}
+	}
+
+	if (any_offline)
+		result = 0;
+	else
+		ksft_print_msg("could not complete a domain offline cycle\n");
+
+out:
+	kill_child(pid);
+	return result;
+}
+
+struct resctrl_test mpam_rmid_offline_test = {
+	.name = "MPAM_RMID_OFFLINE",
+	.group = "MPAM",
+	.resource = "L3",
+	.vendor_specific = ARCH_ARM,
+	.feature_check = rmid_offline_feature_check,
+	.run_test = rmid_offline_run_test,
 };

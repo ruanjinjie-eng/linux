@@ -251,5 +251,6 @@ extern struct resctrl_test mpam_mon_group_move_test;
 extern struct resctrl_test mpam_cdp_remount_test;
 extern struct resctrl_test mpam_limbo_unmount_test;
 extern struct resctrl_test mpam_domain_status_test;
+extern struct resctrl_test mpam_rmid_offline_test;
 
 #endif /* RESCTRL_H */
