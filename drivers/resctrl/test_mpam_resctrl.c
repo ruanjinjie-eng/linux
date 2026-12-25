@@ -296,6 +296,37 @@ static void test_percent_to_max_rounding(struct kunit *test)
 	KUNIT_EXPECT_LE(test, 4 * num_rounded_up, 3 * total);
 }
 
+static void test_mpam_evt_cfg_to_opts(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, mpam_evt_cfg_to_opts(MPAM_MBM_FILTER_READ),
+			COUNT_READ);
+	KUNIT_EXPECT_EQ(test, mpam_evt_cfg_to_opts(MPAM_MBM_FILTER_WRITE),
+			COUNT_WRITE);
+	KUNIT_EXPECT_EQ(test, mpam_evt_cfg_to_opts(MPAM_MBM_FILTER_READ |
+						   MPAM_MBM_FILTER_WRITE),
+			COUNT_BOTH);
+}
+
+static void test_mpam_mbm_transactions(struct kunit *test)
+{
+	const struct resctrl_mbm_transaction *transactions;
+	unsigned int num;
+
+	transactions = resctrl_arch_mbm_transactions(&num);
+	KUNIT_ASSERT_EQ(test, num, 2);
+	KUNIT_EXPECT_STREQ(test, transactions[0].name, "reads");
+	KUNIT_EXPECT_EQ(test, transactions[0].val, MPAM_MBM_FILTER_READ);
+	KUNIT_EXPECT_STREQ(test, transactions[1].name, "writes");
+	KUNIT_EXPECT_EQ(test, transactions[1].val, MPAM_MBM_FILTER_WRITE);
+}
+
+static void test_mpam_is_evt_configurable(struct kunit *test)
+{
+	enum resctrl_event_id evt = QOS_L3_MBM_TOTAL_EVENT_ID;
+
+	KUNIT_EXPECT_FALSE(test, resctrl_arch_is_evt_configurable(evt));
+}
+
 static struct kunit_case mpam_resctrl_test_cases[] = {
 	KUNIT_CASE(test_get_mba_granularity),
 	KUNIT_CASE_PARAM(test_mbw_max_to_percent, test_percent_value_gen_params),
@@ -304,6 +335,9 @@ static struct kunit_case mpam_resctrl_test_cases[] = {
 	KUNIT_CASE(test_percent_to_max_rounding),
 	KUNIT_CASE_PARAM(test_percent_max_roundtrip_stability,
 			 test_all_bwa_wd_gen_params),
+	KUNIT_CASE(test_mpam_evt_cfg_to_opts),
+	KUNIT_CASE(test_mpam_mbm_transactions),
+	KUNIT_CASE(test_mpam_is_evt_configurable),
 	{}
 };
 

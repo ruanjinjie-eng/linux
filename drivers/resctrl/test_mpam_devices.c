@@ -382,9 +382,136 @@ static void test_mpam_reset_msc_bitmap(struct kunit *test)
 	mutex_unlock(&fake_msc.part_sel_lock);
 }
 
+static void test_ris_msmon_read_config_only_overflow(struct kunit *test)
+{
+	struct mpam_vmsc fake_vmsc = { };
+	struct mpam_msc_ris fake_ris = { };
+	struct msmon_mbwu_state state = { };
+	struct mpam_msc fake_msc = { };
+	struct mon_read mon = { };
+	struct mon_cfg cfg = { };
+	char __iomem *buf;
+	u32 *hwregs;
+	u64 val = 0;
+	u32 ctl, flt;
+
+	buf = (__force char __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	if (!buf)
+		return;
+
+	hwregs = (__force u32 *)buf;
+	fake_msc.iface = MPAM_IFACE_MMIO;
+	fake_msc.mapped_hwpage = buf;
+	fake_msc.mapped_hwpage_sz = SZ_16K;
+	cpumask_copy(&fake_msc.accessibility, cpu_possible_mask);
+	raw_spin_lock_init(&fake_msc._mon_sel_lock);
+
+	fake_vmsc.msc = &fake_msc;
+	fake_ris.ris_idx = 0;
+	fake_ris.vmsc = &fake_vmsc;
+	fake_ris.mbwu_state = &state;
+
+	cfg = (struct mon_cfg) {
+		.mon = 0,
+		.match_pmg = true,
+		.partid = 1,
+		.pmg = 2,
+	};
+	mon = (struct mon_read) {
+		.ris = &fake_ris,
+		.ctx = &cfg,
+		.type = mpam_feat_msmon_mbwu_31counter,
+	};
+
+	gen_msmon_ctl_flt_vals(&mon, &ctl, &flt);
+	hwregs[MSMON_CFG_MBWU_FLT / 4] = flt;
+	hwregs[MSMON_CFG_MBWU_CTL / 4] = ctl | MSMON_CFG_x_CTL_EN |
+					  MSMON_CFG_x_CTL_OFLOW_STATUS;
+
+	guard(preempt)();
+
+	mon.val = NULL;
+	mpam_mon_sel_lock(&fake_msc);
+	__ris_msmon_read_locked(&mon);
+	mpam_mon_sel_unlock(&fake_msc);
+	KUNIT_EXPECT_EQ(test, mon.err, 0);
+	KUNIT_EXPECT_TRUE(test, hwregs[MSMON_CFG_MBWU_CTL / 4] &
+				 MSMON_CFG_x_CTL_OFLOW_STATUS);
+	KUNIT_EXPECT_EQ(test, state.correction, 0);
+
+	mon.err = 0;
+	mon.val = &val;
+	mpam_mon_sel_lock(&fake_msc);
+	__ris_msmon_read_locked(&mon);
+	mpam_mon_sel_unlock(&fake_msc);
+	KUNIT_EXPECT_EQ(test, mon.err, 0);
+	KUNIT_EXPECT_FALSE(test, hwregs[MSMON_CFG_MBWU_CTL / 4] &
+				  MSMON_CFG_x_CTL_OFLOW_STATUS);
+	KUNIT_EXPECT_EQ(test, state.correction,
+			mpam_msmon_overflow_val(mpam_feat_msmon_mbwu_31counter,
+						&fake_msc));
+	KUNIT_EXPECT_EQ(test, val, state.correction);
+}
+
+static void setup_fake_vmsc_two_ris(void)
+{
+	reset_fake_hierarchy();
+	fake_comp1.class = &fake_class;
+	list_add(&fake_comp1.class_list, &fake_class.components);
+	fake_vmsc1.comp = &fake_comp1;
+	list_add(&fake_vmsc1.comp_list, &fake_comp1.vmsc);
+	fake_ris1.vmsc = &fake_vmsc1;
+	list_add(&fake_ris1.vmsc_list, &fake_vmsc1.ris);
+	fake_ris2.vmsc = &fake_vmsc1;
+	list_add(&fake_ris2.vmsc_list, &fake_vmsc1.ris);
+}
+
+static void test_mpam_enable_merge_features_rwbw(struct kunit *test)
+{
+	mutex_lock(&mpam_list_lock);
+
+	/* One vMSC with two MBWU RIS, both supporting RWBW */
+	setup_fake_vmsc_two_ris();
+	mpam_set_feature(mpam_feat_msmon_mbwu, &fake_ris1.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris1.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu, &fake_ris2.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris2.props);
+
+	mpam_enable_merge_features(&fake_classes_list);
+
+	KUNIT_EXPECT_TRUE(test, mpam_has_feature(mpam_feat_msmon_mbwu_rwbw,
+						 &fake_class.props));
+
+	/* One MBWU RIS in the vMSC lacks RWBW */
+	setup_fake_vmsc_two_ris();
+	mpam_set_feature(mpam_feat_msmon_mbwu, &fake_ris1.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu, &fake_ris2.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris2.props);
+
+	mpam_enable_merge_features(&fake_classes_list);
+
+	KUNIT_EXPECT_FALSE(test, mpam_has_feature(mpam_feat_msmon_mbwu_rwbw,
+						  &fake_class.props));
+
+	/* One RIS is not MBWU capable and does not constrain RWBW */
+	setup_fake_vmsc_two_ris();
+	mpam_set_feature(mpam_feat_msmon_mbwu, &fake_ris1.props);
+	mpam_set_feature(mpam_feat_msmon_mbwu_rwbw, &fake_ris1.props);
+	mpam_set_feature(mpam_feat_cpor_part, &fake_ris2.props);
+
+	mpam_enable_merge_features(&fake_classes_list);
+
+	KUNIT_EXPECT_TRUE(test, mpam_has_feature(mpam_feat_msmon_mbwu_rwbw,
+						 &fake_class.props));
+
+	mutex_unlock(&mpam_list_lock);
+}
+
 static struct kunit_case mpam_devices_test_cases[] = {
 	KUNIT_CASE(test_mpam_reset_msc_bitmap),
 	KUNIT_CASE(test_mpam_enable_merge_features),
+	KUNIT_CASE(test_mpam_enable_merge_features_rwbw),
+	KUNIT_CASE(test_ris_msmon_read_config_only_overflow),
 	KUNIT_CASE(test__props_mismatch),
 	{}
 };
