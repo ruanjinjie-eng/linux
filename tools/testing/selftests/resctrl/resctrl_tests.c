@@ -25,6 +25,7 @@ static struct resctrl_test *resctrl_tests[] = {
 	&mpam_mon_group_move_test,
 	&mpam_cdp_remount_test,
 	&mpam_limbo_unmount_test,
+	&mpam_domain_status_test,
 };
 
 static bool detect_aarch64(void)

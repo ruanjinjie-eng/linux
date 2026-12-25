@@ -812,3 +812,48 @@ struct resctrl_test mpam_limbo_unmount_test = {
 	.feature_check = limbo_unmount_feature_check,
 	.run_test = limbo_unmount_run_test,
 };
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * Report an unknown schemata domain in last_cmd_status.
+ *
+ * The status must name the rejected domain rather than report "ok".
+ * Fixed by commit fa4058444973 ("fs/resctrl: Report unknown schemata
+ * domains").
+ *
+ * https://lore.kernel.org/all/20261118205825.3339003-1-nirmoyd@nvidia.com/
+ */
+static bool domain_status_feature_check(const struct resctrl_test *test)
+{
+	return test_resource_feature_check(test) &&
+	       resource_info_file_exists("L3_MON", "num_rmids");
+}
+
+static int domain_status_run_test(const struct resctrl_test *test,
+				  const struct user_params *uparams)
+{
+	char last[512];
+	int rc;
+
+	rc = write_text(RESCTRL_PATH "/schemata", "L3:99999=1\n");
+	if (rc != -EINVAL) {
+		ksft_print_msg("bad domain write returned %d\n", rc);
+		return -1;
+	}
+	read_last_cmd(last, sizeof(last));
+	if (!last[0] || !strcmp(last, "ok") || !strstr(last, "99999")) {
+		ksft_print_msg("last_cmd_status is '%s'\n", last);
+		return -1;
+	}
+	return 0;
+}
+
+struct resctrl_test mpam_domain_status_test = {
+	.name = "MPAM_DOMAIN_STATUS",
+	.group = "MPAM",
+	.resource = "L3",
+	.vendor_specific = ARCH_ARM,
+	.feature_check = domain_status_feature_check,
+	.run_test = domain_status_run_test,
+};
