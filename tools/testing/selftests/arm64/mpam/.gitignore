@@ -4,3 +4,4 @@ num_rmids
 cdp_capable
 cdp_partids
 msc_sleep
+cdp_hotplug
