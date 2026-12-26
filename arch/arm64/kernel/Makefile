@@ -10,8 +10,8 @@ CFLAGS_REMOVE_return_address.o = $(CC_FLAGS_FTRACE)
 
 # Remove stack protector to avoid triggering unneeded stack canary
 # checks due to randomize_kstack_offset.
-CFLAGS_REMOVE_syscall.o	 = -fstack-protector -fstack-protector-strong
-CFLAGS_syscall.o	+= -fno-stack-protector
+CFLAGS_REMOVE_entry-common.o = -fstack-protector -fstack-protector-strong
+CFLAGS_entry-common.o += -fno-stack-protector
 
 # When KASAN is enabled, a stack trace is recorded for every alloc/free, which
 # can significantly impact performance. Avoid instrumenting the stack trace

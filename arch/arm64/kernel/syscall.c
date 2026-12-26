@@ -6,7 +6,6 @@
 #include <linux/errno.h>
 #include <linux/nospec.h>
 #include <linux/ptrace.h>
-#include <linux/randomize_kstack.h>
 #include <linux/syscalls.h>
 
 #include <asm/debug-monitors.h>
@@ -41,8 +40,6 @@ static void invoke_syscall(struct pt_regs *regs, unsigned int scno,
 			   const syscall_fn_t syscall_table[])
 {
 	long ret;
-
-	add_random_kstack_offset();
 
 	if (likely(scno < sc_nr)) {
 		syscall_fn_t syscall_fn;
