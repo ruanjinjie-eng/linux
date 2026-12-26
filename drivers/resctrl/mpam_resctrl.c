@@ -186,6 +186,42 @@ static void mpam_resctrl_monitor_sync_abmc_vals(struct rdt_resource *l3)
 	 */
 }
 
+static bool mpam_resctrl_is_mb_control(enum resctrl_res_level rid)
+{
+	switch (rid) {
+	case RDT_RESOURCE_MBA:
+	case RDT_RESOURCE_MB_MIN:
+	case RDT_RESOURCE_MB_PRI:
+	case RDT_RESOURCE_MB_HDL:
+	case RDT_RESOURCE_MB_OPT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * MB controls are per-partid and can't hide CDP by cloning one value
+ * across both partids. Hide them while CDP is enabled unless CDP was
+ * enabled on MBA itself, where two configurations avoid the aliasing.
+ * Restore the initialised controls once CDP is disabled on unmount.
+ */
+static void mpam_resctrl_cdp_update_mb_controls(bool enable)
+{
+	struct mpam_resctrl_res *res;
+	enum resctrl_res_level rid;
+
+	for_each_mpam_resctrl_control(res, rid) {
+		if (!mpam_resctrl_is_mb_control(rid))
+			continue;
+
+		if (enable && !res->cdp_enabled)
+			res->resctrl_res.alloc_capable = false;
+		else if (res->class)
+			res->resctrl_res.alloc_capable = true;
+	}
+}
+
 int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 {
 	u32 partid_i = RESCTRL_RESERVED_CLOSID, partid_d = RESCTRL_RESERVED_CLOSID;
@@ -217,21 +253,7 @@ int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 	else
 		l3->mon.num_rmid = resctrl_arch_system_num_rmid_idx();
 
-	/* The mbw_max feature can't hide cdp as it's a per-partid maximum. */
-	if (cdp_enabled && !mpam_resctrl_controls[RDT_RESOURCE_MBA].cdp_enabled)
-		mpam_resctrl_controls[RDT_RESOURCE_MBA].resctrl_res.alloc_capable = false;
-
-	/*
-	 * If resctrl has attempted to enable CDP on MBA, re-enable MBA as two
-	 * configurations will be provided so there is no aliasing problem.
-	 */
-	if (mpam_resctrl_controls[RDT_RESOURCE_MBA].cdp_enabled &&
-	    mpam_resctrl_controls[RDT_RESOURCE_MBA].class)
-		mpam_resctrl_controls[RDT_RESOURCE_MBA].resctrl_res.alloc_capable = true;
-
-	/* On unmount when CDP is disabled, re-enable MBA */
-	if (!cdp_enabled && mpam_resctrl_controls[RDT_RESOURCE_MBA].class)
-		mpam_resctrl_controls[RDT_RESOURCE_MBA].resctrl_res.alloc_capable = true;
+	mpam_resctrl_cdp_update_mb_controls(enable);
 
 	if (enable) {
 		if (mpam_partid_max < 1)
