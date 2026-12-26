@@ -56,7 +56,8 @@ static void invoke_syscall(struct pt_regs *regs, unsigned int scno,
 }
 
 static __always_inline void el0_svc_common(struct pt_regs *regs, int scno, int sc_nr,
-					   const syscall_fn_t syscall_table[])
+					   const syscall_fn_t syscall_table[],
+					   const bool preset_enosys)
 {
 	unsigned long flags = read_thread_flags();
 	unsigned long work;
@@ -82,6 +83,25 @@ static __always_inline void el0_svc_common(struct pt_regs *regs, int scno, int s
 	 * (Similarly for HVC and SMC elsewhere.)
 	 */
 
+	/*
+	 * For native tasks nothing on the syscall entry path reads x0 as the
+	 * first syscall argument any more: the syscall wrappers, seccomp,
+	 * audit and the syscall restart path all source it from orig_x0.
+	 * Presetting x0 to -ENOSYS here therefore only affects the value a
+	 * tracer observes for x0 at the syscall-enter stop, and a syscall
+	 * which is skipped without an explicit return value (for example a
+	 * tracer rewriting the syscall number to -1 without initialising x0)
+	 * fails with -ENOSYS instead of the value the tracee passed in x0.
+	 *
+	 * Compat tasks cannot do this: the compat syscall wrappers pass
+	 * regs[0] as the first argument and compat tracers follow the
+	 * 32-bit kernel convention of reading the argument from x0 (GPR
+	 * slot 0) rather than orig_x0 (GPR slot 17) at the syscall-enter
+	 * stop.
+	 */
+	if (preset_enosys)
+		syscall_set_return_value(current, regs, -ENOSYS, 0);
+
 	if (unlikely(flags & _TIF_MTE_ASYNC_FAULT)) {
 		/*
 		 * Process the asynchronous tag check fault before the actual
@@ -95,21 +115,11 @@ static __always_inline void el0_svc_common(struct pt_regs *regs, int scno, int s
 	work = READ_ONCE(current_thread_info()->syscall_work);
 	if (unlikely(work & SYSCALL_WORK_ENTER)) {
 		/*
-		 * The de-facto standard way to skip a system call using ptrace
-		 * is to set the system call to -1 (NO_SYSCALL) and set x0 to a
-		 * suitable error code for consumption by userspace. However,
-		 * this cannot be distinguished from a user-issued syscall(-1)
-		 * and so we must set x0 to -ENOSYS here in case the tracer doesn't
-		 * issue the skip and we fall into trace_exit with x0 preserved.
-		 *
-		 * This is slightly odd because it also means that if a tracer
-		 * sets the system call number to -1 but does not initialise x0,
-		 * then x0 will be preserved for all system calls apart from a
-		 * user-issued syscall(-1). However, requesting a skip and not
-		 * setting the return value is unlikely to do anything sensible
-		 * anyway.
+		 * Compat tasks cannot rely on the preset above, so still
+		 * cover a syscall skipped by rewriting the number to -1
+		 * (NO_SYSCALL) without the tracer setting a return value.
 		 */
-		if (scno == NO_SYSCALL)
+		if (!preset_enosys && scno == NO_SYSCALL)
 			syscall_set_return_value(current, regs, -ENOSYS, 0);
 		if (!syscall_trace_enter(regs, work, scno))
 			goto trace_exit;
@@ -127,13 +137,14 @@ trace_exit:
 
 void do_el0_svc(struct pt_regs *regs)
 {
-	el0_svc_common(regs, regs->regs[8], __NR_syscalls, sys_call_table);
+	el0_svc_common(regs, regs->regs[8], __NR_syscalls,
+		       sys_call_table, true);
 }
 
 #ifdef CONFIG_COMPAT
 void do_el0_svc_compat(struct pt_regs *regs)
 {
 	el0_svc_common(regs, regs->regs[7], __NR_compat32_syscalls,
-		       compat_sys_call_table);
+		       compat_sys_call_table, false);
 }
 #endif
